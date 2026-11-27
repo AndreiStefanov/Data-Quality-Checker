@@ -138,6 +138,72 @@ public abstract class AnsiSqlDialectBase : ISqlDialect
             """;
     }
 
+    public string BuildPreviewByPrimaryKeysSql(
+        string? schemaName,
+        string tableName,
+        string primaryKeyColumn)
+    {
+        var formattedTable = FormatTableName(schemaName, tableName);
+        var quotedPk = QuoteIdentifier(primaryKeyColumn);
+
+        return $"""
+            SELECT *
+            FROM {formattedTable}
+            WHERE {quotedPk} IN @PrimaryKeys
+            ORDER BY {quotedPk} ASC
+            LIMIT @Limit;
+            """;
+    }
+
+    public string BuildPreviewByScalarPredicateSql(
+        string? schemaName,
+        string tableName,
+        string primaryKeyColumn,
+        string failurePredicateSql)
+    {
+        if (string.IsNullOrWhiteSpace(failurePredicateSql))
+        {
+            throw new ArgumentException("Failure predicate SQL cannot be empty.", nameof(failurePredicateSql));
+        }
+
+        var formattedTable = FormatTableName(schemaName, tableName);
+        var quotedPk = QuoteIdentifier(primaryKeyColumn);
+
+        return $"""
+            SELECT *
+            FROM {formattedTable}
+            WHERE {failurePredicateSql}
+            ORDER BY {quotedPk} ASC
+            LIMIT @Limit;
+            """;
+    }
+
+    public string BuildPreviewUniqueDuplicatesSql(
+        string? schemaName,
+        string tableName,
+        string primaryKeyColumn,
+        string columnName)
+    {
+        var formattedTable = FormatTableName(schemaName, tableName);
+        var quotedPk = QuoteIdentifier(primaryKeyColumn);
+        var quotedCol = QuoteIdentifier(columnName);
+
+        return $"""
+            SELECT t.*
+            FROM {formattedTable} AS t
+            INNER JOIN (
+                SELECT {quotedCol} AS dup_key
+                FROM {formattedTable}
+                WHERE {quotedCol} IS NOT NULL
+                GROUP BY {quotedCol}
+                HAVING COUNT(*) > 1
+                LIMIT @Limit
+            ) AS d ON t.{quotedCol} = d.dup_key
+            ORDER BY t.{quotedPk} ASC
+            LIMIT @Limit;
+            """;
+    }
+
     public abstract Task<DbConnection> OpenReadOnlyConnectionAsync(
         string connectionString,
         CancellationToken cancellationToken = default);

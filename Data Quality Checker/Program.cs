@@ -1,49 +1,82 @@
+using System.Text.Json.Serialization;
+using DataQualityChecker.Application.Orchestration;
 using DataQualityChecker.Infrastructure.DependencyInjection;
 using DataQualityChecker.Infrastructure.Logging;
 using DataQualityChecker.Infrastructure.Persistence;
+using DataQualityChecker.Presentation.Api;
+using DataQualityChecker.Presentation.Cli;
 using Microsoft.EntityFrameworkCore;
 using Scalar.AspNetCore;
 using Serilog;
+using Serilog.Events;
+
+var isCliScan = args.Length > 0 && args[0].Equals("scan", StringComparison.OrdinalIgnoreCase);
 
 // Bootstrap logger captures startup errors with PII/secret scrubbing active
 Log.Logger = new LoggerConfiguration()
+    .MinimumLevel.Is(isCliScan ? LogEventLevel.Warning : LogEventLevel.Information)
     .WriteTo.Console(new SanitizingTextFormatter())
     .CreateBootstrapLogger();
 
 try
 {
-    var builder = WebApplication.CreateBuilder(args);
+    // Prevent CLI scan flags (like boolean --pii-pk) from colliding with ASP.NET Core CommandLineConfigurationProvider.
+    var builder = WebApplication.CreateBuilder(isCliScan ? [] : args);
 
-    builder.Host.UseSerilog((context, services, config) => config
-        .ReadFrom.Configuration(context.Configuration)
-        .ReadFrom.Services(services)
-        .Destructure.With<PiiRedactingDestructuringPolicy>()
-        .Enrich.FromLogContext()
-        .Enrich.With<PiiRedactingLogEventEnricher>()
-        .WriteTo.Console(new SanitizingTextFormatter()));
+    builder.Host.UseSerilog((context, services, config) =>
+    {
+        config
+            .ReadFrom.Configuration(context.Configuration)
+            .ReadFrom.Services(services)
+            .Destructure.With<PiiRedactingDestructuringPolicy>()
+            .Enrich.FromLogContext()
+            .Enrich.With<PiiRedactingLogEventEnricher>()
+            .WriteTo.Console(new SanitizingTextFormatter());
 
-    var defaultConnectionString = builder.Configuration.GetConnectionString("DefaultConnection")
-        ?? "Data Source=App_Data/dqc.db";
+        if (isCliScan)
+        {
+            config.MinimumLevel.Warning();
+        }
+    });
 
-    // Embedded SQLite (WAL) internal state store
+    var cliStateDbOverride = isCliScan ? CliScanCommand.ExtractStateDbOverride(args[1..]) : null;
+
+    // Embedded SQLite (WAL) internal state store (resolve connection string lazily so test host overrides apply)
     builder.Services.AddSingleton<SqlitePragmaConnectionInterceptor>();
     builder.Services.AddDbContext<DqcDbContext>((serviceProvider, options) =>
-        options.UseSqlite(defaultConnectionString)
-            .AddInterceptors(serviceProvider.GetRequiredService<SqlitePragmaConnectionInterceptor>()));
+    {
+        var connStr = cliStateDbOverride
+            ?? serviceProvider.GetRequiredService<IConfiguration>().GetConnectionString("DefaultConnection")
+            ?? "Data Source=App_Data/dqc.db";
+        options.UseSqlite(connStr)
+            .AddInterceptors(serviceProvider.GetRequiredService<SqlitePragmaConnectionInterceptor>());
+    });
 
-    // Native .NET 10 OpenAPI + Scalar + Controllers + Validation Engine
-    builder.Services.AddDqcValidationEngine();
+    builder.Services.ConfigureHttpJsonOptions(options =>
+        options.SerializerOptions.Converters.Add(new JsonStringEnumConverter()));
+
+    builder.Services.AddDqcValidationEngine(builder.Configuration, builder.Environment);
     builder.Services.AddControllers();
     builder.Services.AddOpenApi();
 
     var app = builder.Build();
 
     // Ensure SQLite folder exists and apply migrations on startup
-    SqliteDatabaseSetup.EnsureDirectoryExists(defaultConnectionString);
+    var runtimeConnectionString = cliStateDbOverride
+        ?? app.Configuration.GetConnectionString("DefaultConnection")
+        ?? "Data Source=App_Data/dqc.db";
+    SqliteDatabaseSetup.EnsureDirectoryExists(runtimeConnectionString);
     using (var scope = app.Services.CreateScope())
     {
         var db = scope.ServiceProvider.GetRequiredService<DqcDbContext>();
-        db.Database.Migrate();
+        await db.Database.MigrateAsync();
+    }
+
+    if (isCliScan)
+    {
+        using var cliScope = app.Services.CreateScope();
+        var orchestrator = cliScope.ServiceProvider.GetRequiredService<ScanOrchestrator>();
+        return await CliScanCommand.ExecuteAsync(args[1..], orchestrator, Console.Out, Console.Error);
     }
 
     app.MapOpenApi();
@@ -62,16 +95,19 @@ try
 
     app.UseAuthorization();
     app.MapControllers();
+    app.MapScanEndpoints();
 
-    app.Run();
+    await app.RunAsync();
+    return 0;
 }
 catch (Exception ex) when (ex is not HostAbortedException)
 {
     Log.Fatal(ex, "Application terminated unexpectedly");
+    return 1;
 }
 finally
 {
-    Log.CloseAndFlush();
+    await Log.CloseAndFlushAsync();
 }
 
 public partial class Program;

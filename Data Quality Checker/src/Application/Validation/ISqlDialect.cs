@@ -40,6 +40,23 @@ public interface ISqlDialect
         string columnName,
         int limit);
 
+    string BuildPreviewByPrimaryKeysSql(
+        string? schemaName,
+        string tableName,
+        string primaryKeyColumn);
+
+    string BuildPreviewByScalarPredicateSql(
+        string? schemaName,
+        string tableName,
+        string primaryKeyColumn,
+        string failurePredicateSql);
+
+    string BuildPreviewUniqueDuplicatesSql(
+        string? schemaName,
+        string tableName,
+        string primaryKeyColumn,
+        string columnName);
+
     Task<DbConnection> OpenReadOnlyConnectionAsync(
         string connectionString,
         CancellationToken cancellationToken = default);
