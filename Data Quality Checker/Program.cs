@@ -75,11 +75,8 @@ try
 
     var app = builder.Build();
 
-    if (isCliScan)
-    {
-        // Fail fast on missing/invalid DQC_HMAC_SECRET before creating App_Data/dqc.db or running migrations
-        _ = app.Services.GetRequiredService<DataQualityChecker.Domain.Security.HmacFingerprinter>();
-    }
+    // Fail fast on missing/invalid DQC_HMAC_SECRET before creating App_Data/dqc.db or running migrations
+    _ = app.Services.GetRequiredService<DataQualityChecker.Domain.Security.HmacFingerprinter>();
 
     // Ensure SQLite folder exists and apply migrations on startup
     var runtimeConnectionString = cliStateDbOverride

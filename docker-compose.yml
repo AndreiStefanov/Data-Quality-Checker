@@ -5,11 +5,12 @@ services:
       dockerfile: Dockerfile
     container_name: dqc-api
     env_file:
-      - .env
+      - path: .env
+        required: false
     ports:
       - "8080:8080"
     environment:
-      - ASPNETCORE_ENVIRONMENT=Development
+      - ASPNETCORE_ENVIRONMENT=${ASPNETCORE_ENVIRONMENT:-Production}
       - ASPNETCORE_URLS=http://+:8080
       - ConnectionStrings__DefaultConnection=Data Source=/app/App_Data/dqc.db
       - DQC_HMAC_SECRET=${DQC_HMAC_SECRET}

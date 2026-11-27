@@ -14,7 +14,8 @@ RUN dotnet publish "Data Quality Checker.csproj" -c Release -o /app/publish /p:U
 # Stage 2: Runtime (no SDK — smaller final image)
 FROM mcr.microsoft.com/dotnet/aspnet:10.0 AS final
 WORKDIR /app
-RUN mkdir -p /app/App_Data
+RUN mkdir -p /app/App_Data && chown -R $APP_UID:$APP_UID /app/App_Data
 EXPOSE 8080
 COPY --from=build /app/publish .
+USER $APP_UID
 ENTRYPOINT ["dotnet", "DataQualityChecker.dll"]
