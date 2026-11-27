@@ -1,3 +1,7 @@
+using System.Data;
+using System.Data.Common;
+using System.Diagnostics.CodeAnalysis;
+using DataQualityChecker.Application.Preview;
 using DataQualityChecker.Application.Validation;
 using DataQualityChecker.Domain.Enums;
 using DataQualityChecker.Infrastructure.Dialects;
@@ -16,6 +20,11 @@ public sealed class PostgresDialectAndCompilerTests
     [InlineData("CRONUS USA$Customer", "\"CRONUS USA$Customer\"")]
     [InlineData("Ledger Entry", "\"Ledger Entry\"")]
     [InlineData("Unit$Price_2026", "\"Unit$Price_2026\"")]
+    [InlineData("No.", "\"No.\"")]
+    [InlineData("E-Mail", "\"E-Mail\"")]
+    [InlineData("VAT Registration No.", "\"VAT Registration No.\"")]
+    [InlineData("G/L Account No.", "\"G/L Account No.\"")]
+    [InlineData("Amount (LCY)", "\"Amount (LCY)\"")]
     public void QuoteIdentifier_AllowsSpacesAndDollarAndQuotesSafely(string identifier, string expected)
     {
         _dialect.QuoteIdentifier(identifier).ShouldBe(expected);
@@ -27,6 +36,8 @@ public sealed class PostgresDialectAndCompilerTests
     [InlineData("   ")]
     [InlineData(" leading_space")]
     [InlineData("trailing_space ")]
+    [InlineData(".leading")]
+    [InlineData("a..b")]
     [InlineData("users; DROP TABLE users;")]
     [InlineData("users--comment")]
     [InlineData("users/*comment*/")]
@@ -36,10 +47,23 @@ public sealed class PostgresDialectAndCompilerTests
     [InlineData("[users]")]
     [InlineData("users\nSELECT 1")]
     [InlineData("users\0")]
-    [InlineData("schema.table")]
     public void QuoteIdentifier_RejectsInjectionAndControlSequences(string? unsafeIdentifier)
     {
         Should.Throw<ArgumentException>(() => _dialect.QuoteIdentifier(unsafeIdentifier!));
+    }
+
+    [Fact]
+    public void QuoteIdentifier_RejectsIdentifiersExceeding63Utf8Bytes()
+    {
+        var exactly63 = new string('a', PostgresDialect.MaxIdentifierByteLength);
+        _dialect.QuoteIdentifier(exactly63).ShouldBe($"\"{exactly63}\"");
+
+        var sixtyFourAscii = new string('a', PostgresDialect.MaxIdentifierByteLength + 1);
+        Should.Throw<ArgumentException>(() => _dialect.QuoteIdentifier(sixtyFourAscii));
+
+        // 32 2-byte UTF-8 characters = 64 bytes (< 128 chars, > 63 bytes)
+        var sixtyFourUtf8Bytes = new string('ă', 32);
+        Should.Throw<ArgumentException>(() => _dialect.QuoteIdentifier(sixtyFourUtf8Bytes));
     }
 
     [Fact]
@@ -99,19 +123,24 @@ public sealed class PostgresDialectAndCompilerTests
 
         var sampleSql = _dialect.BuildUniqueSamplePrimaryKeysSql("public", "Ledger Entry", "Entry ID", "Doc$No", 100);
         var expectedSampleSql = """
-            SELECT CAST(t."Entry ID" AS TEXT) AS "PkValue"
-            FROM "public"."Ledger Entry" AS t
-            INNER JOIN (
-                SELECT "Doc$No" AS dup_key
-                FROM "public"."Ledger Entry"
-                WHERE "Doc$No" IS NOT NULL
-                GROUP BY "Doc$No"
-                HAVING COUNT(*) > 1
+            SELECT CAST(q."Entry ID" AS TEXT) AS "PkValue"
+            FROM (
+                SELECT DISTINCT t."Entry ID"
+                FROM "public"."Ledger Entry" AS t
+                INNER JOIN (
+                    SELECT "Doc$No" AS dup_key
+                    FROM "public"."Ledger Entry"
+                    WHERE "Doc$No" IS NOT NULL
+                    GROUP BY "Doc$No"
+                    HAVING COUNT(*) > 1
+                    ORDER BY "Doc$No" ASC
+                    LIMIT @Limit
+                ) AS d ON t."Doc$No" = d.dup_key
+                WHERE t."Entry ID" IS NOT NULL
+                ORDER BY t."Entry ID" ASC
                 LIMIT @Limit
-            ) AS d ON t."Doc$No" = d.dup_key
-            WHERE t."Entry ID" IS NOT NULL
-            ORDER BY t."Entry ID" ASC
-            LIMIT @Limit;
+            ) AS q
+            ORDER BY q."Entry ID" ASC;
             """;
 
         NormalizeLineEndings(sampleSql).ShouldBe(NormalizeLineEndings(expectedSampleSql));
@@ -125,9 +154,8 @@ public sealed class PostgresDialectAndCompilerTests
         var explicitScalarProbe = _dialect.BuildScalarNonSurrogatePkProbeSql("public", "Ledger Entry", "Entry ID", predicate);
         explicitScalarProbe.ShouldContain("SELECT 1");
         explicitScalarProbe.ShouldContain("FROM \"public\".\"Ledger Entry\"");
-        explicitScalarProbe.ShouldContain("WHERE \"Entry ID\" IS NOT NULL");
-        explicitScalarProbe.ShouldContain($"AND {predicate}");
-        explicitScalarProbe.ShouldContain("CAST(\"Entry ID\" AS TEXT) !~");
+        explicitScalarProbe.ShouldContain($"WHERE {predicate}");
+        explicitScalarProbe.ShouldContain("AND (\"Entry ID\" IS NULL OR (CAST(\"Entry ID\" AS TEXT) !~");
         explicitScalarProbe.ShouldContain("922337203685477580[0-7]|-922337203685477580[0-8]");
         explicitScalarProbe.ShouldContain("LIMIT 1;");
 
@@ -139,8 +167,7 @@ public sealed class PostgresDialectAndCompilerTests
         explicitUniqueProbe.ShouldContain("SELECT 1");
         explicitUniqueProbe.ShouldContain("FROM \"public\".\"Ledger Entry\" AS t");
         explicitUniqueProbe.ShouldContain("HAVING COUNT(*) > 1");
-        explicitUniqueProbe.ShouldContain("WHERE t.\"Entry ID\" IS NOT NULL");
-        explicitUniqueProbe.ShouldContain("CAST(t.\"Entry ID\" AS TEXT) !~");
+        explicitUniqueProbe.ShouldContain("WHERE (t.\"Entry ID\" IS NULL OR (CAST(t.\"Entry ID\" AS TEXT) !~");
         explicitUniqueProbe.ShouldContain("922337203685477580[0-7]|-922337203685477580[0-8]");
         // Subquery must NOT contain a LIMIT so non-surrogate PKs in later duplicate groups are detected.
         explicitUniqueProbe.Split("AS d ON", StringSplitOptions.None)[0].ShouldNotContain("LIMIT");
@@ -224,6 +251,130 @@ public sealed class PostgresDialectAndCompilerTests
 
     private static object GetPrimaryKeysParameter(object parameters)
         => parameters.GetType().GetProperty("PrimaryKeys")!.GetValue(parameters)!;
+
+    [Fact]
+    public void PostgresDialect_BuildReadOnlyConnectionBuilder_CapsTcpAndCommandTimeouts()
+    {
+        var defaultConn = PostgresDialect.BuildReadOnlyConnectionBuilder(
+            "Host=localhost;Database=app;Username=dqc",
+            PostgresDialect.StandardCommandTimeoutSeconds);
+        defaultConn.Timeout.ShouldBeLessThanOrEqualTo(30);
+        defaultConn.CommandTimeout.ShouldBe(30);
+
+        var zeroInfinite = PostgresDialect.BuildReadOnlyConnectionBuilder(
+            "Host=localhost;Database=app;Username=dqc;Timeout=0;Command Timeout=0",
+            PostgresDialect.StandardCommandTimeoutSeconds);
+        zeroInfinite.Timeout.ShouldBe(30);
+        zeroInfinite.CommandTimeout.ShouldBe(30);
+
+        var oversized = PostgresDialect.BuildReadOnlyConnectionBuilder(
+            "Host=localhost;Database=app;Username=dqc;Timeout=120;Command Timeout=300",
+            PostgresDialect.StandardCommandTimeoutSeconds);
+        oversized.Timeout.ShouldBe(30);
+        oversized.CommandTimeout.ShouldBe(30);
+
+        var lower = PostgresDialect.BuildReadOnlyConnectionBuilder(
+            "Host=localhost;Database=app;Username=dqc;Timeout=5;Command Timeout=10",
+            PostgresDialect.StandardCommandTimeoutSeconds);
+        lower.Timeout.ShouldBe(5);
+        lower.CommandTimeout.ShouldBe(10);
+    }
+
+    [Fact]
+    public async Task PostgresDialect_BeginReadOnlyTransactionAsync_UsesRepeatableReadIsolation()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        await using var fakeConnection = new RecordingDbConnection();
+        await using var tx = await _dialect.BeginReadOnlyTransactionAsync(fakeConnection, ct);
+
+        fakeConnection.BegunIsolationLevel.ShouldBe(IsolationLevel.RepeatableRead);
+        fakeConnection.ExecutedCommands.ShouldContain(PostgresDialect.ReadOnlyTransactionSql);
+    }
+
+    [Fact]
+    public void PostgresDialect_ValidateConnectionString_ValidatesSyntax()
+    {
+        _dialect.ValidateConnectionString("Host=localhost;Database=app;Username=dqc");
+        Should.Throw<ArgumentException>(() => _dialect.ValidateConnectionString("   "));
+        Should.Throw<ArgumentException>(() => _dialect.ValidateConnectionString("UnsupportedKeyword=abc"));
+    }
+
+    [Fact]
+    public void ValueMasker_Matches63ByteTruncatedPostgresPrimaryKeyColumn()
+    {
+        var longPkColumn = new string('a', 60) + "_key_extra";
+        var truncated63 = longPkColumn[..63];
+
+        var masked = ValueMasker.MaskRow(
+            new Dictionary<string, object>
+            {
+                [truncated63] = 42L,
+                ["email"] = "alice@acme.com"
+            },
+            longPkColumn,
+            isPrimaryKeyPii: false,
+            unmask: false);
+
+        masked[truncated63].ShouldBe(42L);
+        masked["email"].ShouldBe("a***@acme.com");
+    }
+
+    private sealed class RecordingDbConnection : DbConnection
+    {
+        public IsolationLevel? BegunIsolationLevel { get; private set; }
+        public List<string> ExecutedCommands { get; } = [];
+
+        [AllowNull]
+        public override string ConnectionString { get; set; } = string.Empty;
+        public override string Database => "fake";
+        public override string DataSource => "fake";
+        public override string ServerVersion => "16.0";
+        public override ConnectionState State => ConnectionState.Open;
+
+        public override void ChangeDatabase(string databaseName) { }
+        public override void Close() { }
+        public override void Open() { }
+
+        protected override DbTransaction BeginDbTransaction(IsolationLevel isolationLevel)
+        {
+            BegunIsolationLevel = isolationLevel;
+            return new RecordingDbTransaction(this, isolationLevel);
+        }
+
+        protected override DbCommand CreateDbCommand() => new RecordingDbCommand(this);
+    }
+
+    private sealed class RecordingDbTransaction(RecordingDbConnection conn, IsolationLevel level) : DbTransaction
+    {
+        protected override DbConnection DbConnection => conn;
+        public override IsolationLevel IsolationLevel => level;
+        public override void Commit() { }
+        public override void Rollback() { }
+    }
+
+    private sealed class RecordingDbCommand(RecordingDbConnection conn) : DbCommand
+    {
+        [AllowNull]
+        public override string CommandText { get; set; } = string.Empty;
+        public override int CommandTimeout { get; set; }
+        public override CommandType CommandType { get; set; }
+        public override bool DesignTimeVisible { get; set; }
+        public override UpdateRowSource UpdatedRowSource { get; set; }
+        protected override DbConnection? DbConnection { get; set; } = conn;
+        protected override DbParameterCollection DbParameterCollection => throw new NotSupportedException();
+        protected override DbTransaction? DbTransaction { get; set; }
+
+        public override void Cancel() { }
+        public override void Prepare() { }
+        protected override DbParameter CreateDbParameter() => throw new NotSupportedException();
+        public override int ExecuteNonQuery()
+        {
+            conn.ExecutedCommands.Add(CommandText);
+            return 0;
+        }
+        public override object? ExecuteScalar() => null;
+        protected override DbDataReader ExecuteDbDataReader(CommandBehavior behavior) => throw new NotSupportedException();
+    }
 
     private static string NormalizeLineEndings(string sql)
         => sql.Replace("\r\n", "\n", StringComparison.Ordinal).Trim();

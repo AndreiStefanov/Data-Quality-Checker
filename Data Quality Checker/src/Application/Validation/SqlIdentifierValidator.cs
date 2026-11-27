@@ -2,19 +2,20 @@ namespace DataQualityChecker.Application.Validation;
 
 /// <summary>
 /// Validates SQL table, schema, column, and generated alias identifiers against injection vectors
-/// while permitting real-world operational/ERP characters (spaces and '$').
+/// while permitting real-world operational/ERP characters (spaces, '$', '.', '-', '/', '(', ')').
 /// </summary>
 public static class SqlIdentifierValidator
 {
     public const int MaxIdentifierLength = 128;
 
-    private static readonly string[] ForbiddenSequences = ["--", "/*", "*/"];
+    private static readonly string[] ForbiddenSequences = ["--", "/*", "*/", ".."];
 
     private static readonly char[] ForbiddenChars = ['\'', '"', '`', '[', ']', ';', '\\'];
 
     /// <summary>
     /// Validates a single SQL identifier segment (schema, table, or column name).
-    /// Allows letters, digits, '_', spaces, and '$'; rejects control chars, quotes, ';', and comment markers.
+    /// Allows letters, digits, '_', spaces, '$', '.', '-', '/', '(', and ')';
+    /// rejects leading '.', "..", control chars, quotes, ';', and comment markers.
     /// </summary>
     public static string ValidateIdentifier(string? identifier, string paramName)
     {
@@ -30,6 +31,13 @@ public static class SqlIdentifierValidator
                 paramName);
         }
 
+        if (identifier[0] == '.')
+        {
+            throw new ArgumentException(
+                "SQL identifier cannot start with '.'.",
+                paramName);
+        }
+
         if (identifier.Length > MaxIdentifierLength)
         {
             throw new ArgumentException(
@@ -42,7 +50,7 @@ public static class SqlIdentifierValidator
             if (identifier.Contains(sequence, StringComparison.Ordinal))
             {
                 throw new ArgumentException(
-                    $"SQL identifier contains forbidden comment sequence '{sequence}'.",
+                    $"SQL identifier contains forbidden sequence '{sequence}'.",
                     paramName);
             }
         }
@@ -59,10 +67,10 @@ public static class SqlIdentifierValidator
                 throw new ArgumentException($"SQL identifier contains forbidden character '{ch}'.", paramName);
             }
 
-            if (!char.IsLetterOrDigit(ch) && ch is not ('_' or ' ' or '$'))
+            if (!char.IsLetterOrDigit(ch) && ch is not ('_' or ' ' or '$' or '.' or '-' or '/' or '(' or ')'))
             {
                 throw new ArgumentException(
-                    $"SQL identifier contains unsupported character '{ch}'. Only letters, digits, '_', spaces, and '$' are permitted.",
+                    $"SQL identifier contains unsupported character '{ch}'. Only letters, digits, '_', spaces, '$', '.', '-', '/', '(', and ')' are permitted.",
                     paramName);
             }
         }

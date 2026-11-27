@@ -197,4 +197,27 @@ public sealed class ConnectionStringResolverTests
             Environment.SetEnvironmentVariable(envVarName, null);
         }
     }
+
+    [Fact]
+    public void Resolve_ThrowsArgumentException_WhenBothInlineAndExplicitEnvVarAreProvided()
+    {
+        var ex = Should.Throw<ArgumentException>(() =>
+            ConnectionStringResolver.Resolve(
+                inlineOrHeaderConnection: "Data Source=inline.db",
+                explicitEnvVarName: "DQC_TARGET_PG"));
+
+        ex.Message.ShouldContain("not both");
+    }
+
+    [Fact]
+    public void Resolve_AllowsInlineHeaderOverride_WhenStoredSourceIdentifierIsEnvVar()
+    {
+        var resolved = ConnectionStringResolver.Resolve(
+            inlineOrHeaderConnection: "Data Source=preview_override.db",
+            explicitEnvVarName: null,
+            storedSourceIdentifier: "env:DQC_TARGET_PG");
+
+        resolved.ConnectionString.ShouldBe("Data Source=preview_override.db");
+        resolved.SafeSourceIdentifier.ShouldBe("ephemeral-header");
+    }
 }

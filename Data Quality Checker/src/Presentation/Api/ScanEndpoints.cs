@@ -1,4 +1,6 @@
 using System.Data.Common;
+using System.Text.Json;
+using System.Text.Json.Serialization;
 using DataQualityChecker.Application.Orchestration;
 using DataQualityChecker.Application.Preview;
 using DataQualityChecker.Application.Security;
@@ -51,6 +53,20 @@ public static class ScanEndpoints
 
                 return Results.Ok(summary);
             }
+            catch (TimeoutException ex)
+            {
+                return Results.Problem(
+                    title: "Target database timeout",
+                    detail: BuildSafeErrorDetail(ex),
+                    statusCode: StatusCodes.Status504GatewayTimeout);
+            }
+            catch (DbException ex)
+            {
+                return Results.Problem(
+                    title: "Target database error",
+                    detail: BuildSafeErrorDetail(ex),
+                    statusCode: StatusCodes.Status422UnprocessableEntity);
+            }
             catch (Exception ex) when (ex is ArgumentException or MissingTargetConnectionException or InvalidOperationException or NotSupportedException)
             {
                 return Results.Problem(
@@ -61,7 +77,9 @@ public static class ScanEndpoints
         })
         .WithName("RunScan")
         .Produces<ScanRunSummary>(StatusCodes.Status200OK)
-        .ProducesProblem(StatusCodes.Status400BadRequest);
+        .ProducesProblem(StatusCodes.Status400BadRequest)
+        .ProducesProblem(StatusCodes.Status422UnprocessableEntity)
+        .ProducesProblem(StatusCodes.Status504GatewayTimeout);
 
         group.MapPost("/runs/{runId:guid}/issues/{issueId:guid}/preview", async (
             Guid runId,
@@ -74,7 +92,11 @@ public static class ScanEndpoints
             httpContext.Response.Headers.Pragma = "no-cache";
 
             PreviewIssueHttpRequest? body = null;
-            if (httpContext.Request.ContentLength is > 0)
+            var readResult = await httpContext.Request.BodyReader.ReadAsync(ct);
+            var hasBodyBytes = !readResult.Buffer.IsEmpty;
+            httpContext.Request.BodyReader.AdvanceTo(readResult.Buffer.Start);
+
+            if (hasBodyBytes)
             {
                 if (!httpContext.Request.HasJsonContentType())
                 {
@@ -84,7 +106,17 @@ public static class ScanEndpoints
                         statusCode: StatusCodes.Status415UnsupportedMediaType);
                 }
 
-                body = await httpContext.Request.ReadFromJsonAsync<PreviewIssueHttpRequest>(ct);
+                try
+                {
+                    body = await httpContext.Request.ReadFromJsonAsync<PreviewIssueHttpRequest>(ct);
+                }
+                catch (JsonException)
+                {
+                    return Results.Problem(
+                        title: "Invalid preview request",
+                        detail: "Preview request body is not valid JSON.",
+                        statusCode: StatusCodes.Status400BadRequest);
+                }
             }
 
             var headerConnection = httpContext.Request.Headers[ConnectionStringResolver.TargetConnectionHeaderName]
@@ -117,6 +149,20 @@ public static class ScanEndpoints
                     detail: SensitiveValueScrubber.Scrub(ex.Message),
                     statusCode: StatusCodes.Status404NotFound);
             }
+            catch (TimeoutException ex)
+            {
+                return Results.Problem(
+                    title: "Target database timeout",
+                    detail: BuildSafeErrorDetail(ex),
+                    statusCode: StatusCodes.Status504GatewayTimeout);
+            }
+            catch (DbException ex)
+            {
+                return Results.Problem(
+                    title: "Target database error",
+                    detail: BuildSafeErrorDetail(ex),
+                    statusCode: StatusCodes.Status422UnprocessableEntity);
+            }
             catch (Exception ex) when (ex is ArgumentException or MissingTargetConnectionException or InvalidOperationException or NotSupportedException)
             {
                 return Results.Problem(
@@ -129,7 +175,10 @@ public static class ScanEndpoints
         .Produces<IssuePreviewResult>(StatusCodes.Status200OK)
         .ProducesProblem(StatusCodes.Status400BadRequest)
         .ProducesProblem(StatusCodes.Status403Forbidden)
-        .ProducesProblem(StatusCodes.Status404NotFound);
+        .ProducesProblem(StatusCodes.Status404NotFound)
+        .ProducesProblem(StatusCodes.Status415UnsupportedMediaType)
+        .ProducesProblem(StatusCodes.Status422UnprocessableEntity)
+        .ProducesProblem(StatusCodes.Status504GatewayTimeout);
 
         return endpoints;
     }
@@ -174,7 +223,7 @@ public static class ScanEndpoints
 
 public sealed record RunScanHttpRequest(
     string? Name,
-    DatabaseDialect Dialect,
+    [property: JsonConverter(typeof(DatabaseDialectJsonConverter))] DatabaseDialect Dialect,
     string? ConnectionEnvVar,
     string? SchemaName,
     string TableName,

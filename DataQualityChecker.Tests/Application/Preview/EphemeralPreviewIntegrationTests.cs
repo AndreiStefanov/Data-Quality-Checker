@@ -1,3 +1,4 @@
+using System.Data.Common;
 using DataQualityChecker.Application.Orchestration;
 using DataQualityChecker.Application.Preview;
 using DataQualityChecker.Application.Security;
@@ -308,6 +309,7 @@ public sealed class EphemeralPreviewIntegrationTests : IAsyncLifetime
         var dialectFactory = new SqlDialectFactory([new PostgresDialect(), new SqliteTargetDialect(config)]);
         var orchestrator = new ScanOrchestrator(
             db,
+            dialectFactory,
             new ScalarBatchExecutor(dialectFactory, new ScalarRuleCompiler()),
             new RelationalRuleExecutor(dialectFactory),
             _fingerprinter);
@@ -318,5 +320,230 @@ public sealed class EphemeralPreviewIntegrationTests : IAsyncLifetime
             Options.Create(new SecurityOptions { DisableLivePreview = false }));
 
         return (orchestrator, previewService, db);
+    }
+
+    [Fact]
+    public async Task SurrogatePkSamplePreview_ExcludesAlreadyRemediatedRows_ForScalarAndUniqueRules()
+    {
+        var ct = TestContext.Current.CancellationToken;
+
+        await using (var conn = new SqliteConnection(_targetConnStr))
+        {
+            await conn.OpenAsync(ct);
+            await using var cmd = conn.CreateCommand();
+            cmd.CommandText = """
+                CREATE TABLE remediation_scalar (
+                    id INTEGER PRIMARY KEY,
+                    email TEXT NULL
+                );
+                CREATE TABLE remediation_unique (
+                    id INTEGER PRIMARY KEY,
+                    code TEXT NOT NULL
+                );
+                INSERT INTO remediation_unique (id, code) VALUES
+                    (1, 'DUP-1'),
+                    (2, 'DUP-1'),
+                    (3, 'DUP-2'),
+                    (4, 'DUP-2');
+                """;
+            await cmd.ExecuteNonQueryAsync(ct);
+
+            await using var tx = (SqliteTransaction)await conn.BeginTransactionAsync(ct);
+            await using var insert = conn.CreateCommand();
+            insert.Transaction = tx;
+            insert.CommandText = "INSERT INTO remediation_scalar (id, email) VALUES (@id, NULL);";
+            var idParam = insert.Parameters.Add("@id", SqliteType.Integer);
+            for (var i = 1; i <= 60; i++)
+            {
+                idParam.Value = i;
+                await insert.ExecuteNonQueryAsync(ct);
+            }
+            await tx.CommitAsync(ct);
+        }
+
+        var (orchestrator, previewService, db) = await CreateServicesAsync(ct);
+        await using var _ = db;
+
+        var scalarSummary = await orchestrator.RunScanAsync(
+            new ScanExecutionRequest(
+                "Remediation-Scalar",
+                DatabaseDialect.Sqlite,
+                "ephemeral:header",
+                _targetConnStr,
+                "main",
+                "remediation_scalar",
+                "id",
+                IsPrimaryKeyPii: false,
+                NotNullColumns: ["email"],
+                UniqueColumns: []),
+            ct);
+
+        var uniqueSummary = await orchestrator.RunScanAsync(
+            new ScanExecutionRequest(
+                "Remediation-Unique",
+                DatabaseDialect.Sqlite,
+                "ephemeral:header",
+                _targetConnStr,
+                "main",
+                "remediation_unique",
+                "id",
+                IsPrimaryKeyPii: false,
+                NotNullColumns: [],
+                UniqueColumns: ["code"]),
+            ct);
+
+        // Remediate rows 1..55 in remediation_scalar and row 1 in remediation_unique after scan.
+        await using (var conn = new SqliteConnection(_targetConnStr))
+        {
+            await conn.OpenAsync(ct);
+            await using var cmd = conn.CreateCommand();
+            cmd.CommandText = """
+                UPDATE remediation_scalar SET email = 'fixed@acme.com' WHERE id <= 55;
+                UPDATE remediation_unique SET code = 'FIXED-1' WHERE id = 1;
+                """;
+            await cmd.ExecuteNonQueryAsync(ct);
+        }
+
+        var scalarPreview = await previewService.PreviewAsync(
+            new IssuePreviewRequest(scalarSummary.RunId, scalarSummary.Issues[0].IssueId, _targetConnStr, null, Unmask: false),
+            ct);
+        scalarPreview.Rows.Select(r => Convert.ToInt64(r["id"])).ShouldBe([56L, 57L, 58L, 59L, 60L]);
+
+        var uniquePreview = await previewService.PreviewAsync(
+            new IssuePreviewRequest(uniqueSummary.RunId, uniqueSummary.Issues[0].IssueId, _targetConnStr, null, Unmask: false),
+            ct);
+        uniquePreview.Rows.Select(r => Convert.ToInt64(r["id"])).ShouldBe([3L, 4L]);
+    }
+
+    [Fact]
+    public async Task NullPrimaryKeyPreview_ReturnsFailingRowViaEphemeralPredicateOnly()
+    {
+        var ct = TestContext.Current.CancellationToken;
+
+        await using (var conn = new SqliteConnection(_targetConnStr))
+        {
+            await conn.OpenAsync(ct);
+            await using var cmd = conn.CreateCommand();
+            cmd.CommandText = """
+                CREATE TABLE null_pk_preview (
+                    id INTEGER NULL,
+                    email TEXT NULL
+                );
+                INSERT INTO null_pk_preview (id, email) VALUES
+                    (NULL, NULL),
+                    (1, 'ok@acme.com');
+                """;
+            await cmd.ExecuteNonQueryAsync(ct);
+        }
+
+        var (orchestrator, previewService, db) = await CreateServicesAsync(ct);
+        await using var _ = db;
+
+        var summary = await orchestrator.RunScanAsync(
+            new ScanExecutionRequest(
+                "NullPk-Preview",
+                DatabaseDialect.Sqlite,
+                "ephemeral:header",
+                _targetConnStr,
+                "main",
+                "null_pk_preview",
+                "id",
+                IsPrimaryKeyPii: false,
+                NotNullColumns: ["email"],
+                UniqueColumns: []),
+            ct);
+
+        summary.Issues[0].LocatorStrategy.ShouldBe(LocatorStrategy.EphemeralPredicateOnly);
+
+        var preview = await previewService.PreviewAsync(
+            new IssuePreviewRequest(summary.RunId, summary.Issues[0].IssueId, _targetConnStr, null, Unmask: false),
+            ct);
+
+        preview.StrategyUsed.ShouldBe(LocatorStrategy.EphemeralPredicateOnly);
+        preview.Rows.Count.ShouldBe(1);
+        preview.Rows[0]["id"].ShouldBeNull();
+    }
+
+    [Fact]
+    public async Task PreviewAsync_ThrowsTimeoutException_WhenTargetExceeds5SecondPreviewBudget()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        var (orchestrator, _, db) = await CreateServicesAsync(ct);
+        await using var _ = db;
+
+        var summary = await orchestrator.RunScanAsync(
+            new ScanExecutionRequest(
+                "Timeout-Preview",
+                DatabaseDialect.Sqlite,
+                "ephemeral:header",
+                _targetConnStr,
+                "main",
+                "text_digit_pks",
+                "id",
+                IsPrimaryKeyPii: false,
+                NotNullColumns: ["email"],
+                UniqueColumns: []),
+            ct);
+
+        var slowDialectFactory = new SingleDialectFactory(new SlowOpenSqliteDialect());
+        var slowPreviewService = new EphemeralReadThroughService(
+            db,
+            slowDialectFactory,
+            Options.Create(new SecurityOptions { DisableLivePreview = false }));
+
+        await Should.ThrowAsync<TimeoutException>(() => slowPreviewService.PreviewAsync(
+            new IssuePreviewRequest(summary.RunId, summary.Issues[0].IssueId, _targetConnStr, null, Unmask: false),
+            ct));
+    }
+
+    private sealed class SingleDialectFactory(ISqlDialect dialect) : ISqlDialectFactory
+    {
+        public ISqlDialect GetDialect(DatabaseDialect d) => dialect;
+    }
+
+    private sealed class SlowOpenSqliteDialect : ISqlDialect
+    {
+        private readonly SqliteTargetDialect _inner = new();
+
+        public DatabaseDialect Dialect => _inner.Dialect;
+        public int DefaultCommandTimeoutSeconds => _inner.DefaultCommandTimeoutSeconds;
+        public string QuoteIdentifier(string identifier) => _inner.QuoteIdentifier(identifier);
+        public void ValidateConnectionString(string connectionString) => _inner.ValidateConnectionString(connectionString);
+        public string FormatTableName(string? schemaName, string tableName) => _inner.FormatTableName(schemaName, tableName);
+        public string BuildNotNullOrEmptyPredicate(string columnName) => _inner.BuildNotNullOrEmptyPredicate(columnName);
+        public string BuildScalarBatchSelectSql(string? schemaName, string tableName, IReadOnlyList<CompiledScalarCheck> checks)
+            => _inner.BuildScalarBatchSelectSql(schemaName, tableName, checks);
+        public string BuildSampleFailingPrimaryKeysSql(string? schemaName, string tableName, string primaryKeyColumn, string failurePredicateSql, int limit)
+            => _inner.BuildSampleFailingPrimaryKeysSql(schemaName, tableName, primaryKeyColumn, failurePredicateSql, limit);
+        public string BuildScalarNonSurrogatePkProbeSql(string? schemaName, string tableName, string primaryKeyColumn, string failurePredicateSql)
+            => _inner.BuildScalarNonSurrogatePkProbeSql(schemaName, tableName, primaryKeyColumn, failurePredicateSql);
+        public string BuildUniqueCountSql(string? schemaName, string tableName, string columnName)
+            => _inner.BuildUniqueCountSql(schemaName, tableName, columnName);
+        public string BuildUniqueSamplePrimaryKeysSql(string? schemaName, string tableName, string primaryKeyColumn, string columnName, int limit)
+            => _inner.BuildUniqueSamplePrimaryKeysSql(schemaName, tableName, primaryKeyColumn, columnName, limit);
+        public string BuildUniqueNonSurrogatePkProbeSql(string? schemaName, string tableName, string primaryKeyColumn, string columnName)
+            => _inner.BuildUniqueNonSurrogatePkProbeSql(schemaName, tableName, primaryKeyColumn, columnName);
+        public string BuildPreviewByPrimaryKeysSql(string? schemaName, string tableName, string primaryKeyColumn)
+            => _inner.BuildPreviewByPrimaryKeysSql(schemaName, tableName, primaryKeyColumn);
+        public Task<(string Sql, object Parameters)> PreparePreviewByPrimaryKeysAsync(
+            DbConnection connection, DbTransaction? transaction, string? schemaName, string tableName, string primaryKeyColumn,
+            IReadOnlyList<string> samplePks, int limit, int commandTimeoutSeconds,
+            string? additionalFailurePredicateSql = null, string? uniqueColumnName = null, CancellationToken cancellationToken = default)
+            => _inner.PreparePreviewByPrimaryKeysAsync(
+                connection, transaction, schemaName, tableName, primaryKeyColumn, samplePks, limit, commandTimeoutSeconds,
+                additionalFailurePredicateSql, uniqueColumnName, cancellationToken);
+        public string BuildPreviewByScalarPredicateSql(string? schemaName, string tableName, string primaryKeyColumn, string failurePredicateSql)
+            => _inner.BuildPreviewByScalarPredicateSql(schemaName, tableName, primaryKeyColumn, failurePredicateSql);
+        public string BuildPreviewUniqueDuplicatesSql(string? schemaName, string tableName, string primaryKeyColumn, string columnName)
+            => _inner.BuildPreviewUniqueDuplicatesSql(schemaName, tableName, primaryKeyColumn, columnName);
+
+        public async Task<DbConnection> OpenReadOnlyConnectionAsync(string connectionString, CancellationToken cancellationToken = default)
+        {
+            await Task.Delay(TimeSpan.FromSeconds(10), cancellationToken);
+            return await _inner.OpenReadOnlyConnectionAsync(connectionString, cancellationToken);
+        }
+
+        public Task<DbTransaction?> BeginReadOnlyTransactionAsync(DbConnection connection, CancellationToken cancellationToken = default)
+            => _inner.BeginReadOnlyTransactionAsync(connection, cancellationToken);
     }
 }

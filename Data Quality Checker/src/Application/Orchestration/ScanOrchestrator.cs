@@ -1,3 +1,5 @@
+using System.Security.Cryptography;
+using System.Text;
 using System.Text.Json;
 using DataQualityChecker.Application.Validation;
 using DataQualityChecker.Domain.Enums;
@@ -14,6 +16,7 @@ namespace DataQualityChecker.Application.Orchestration;
 /// </summary>
 public sealed class ScanOrchestrator(
     DqcDbContext dbContext,
+    ISqlDialectFactory dialectFactory,
     IScalarBatchExecutor scalarExecutor,
     IRelationalRuleExecutor relationalExecutor,
     HmacFingerprinter fingerprinter)
@@ -28,8 +31,10 @@ public sealed class ScanOrchestrator(
         ArgumentException.ThrowIfNullOrWhiteSpace(request.ConnectionString);
         ArgumentException.ThrowIfNullOrWhiteSpace(request.SourceIdentifier);
 
-        var safeTable = SqlIdentifierValidator.ValidateIdentifier(request.TableName, nameof(request));
-        var safePk = SqlIdentifierValidator.ValidateIdentifier(request.PrimaryKeyColumn, nameof(request));
+        var dialect = dialectFactory.GetDialect(request.Dialect);
+
+        var safeTable = SqlIdentifierValidator.ValidateIdentifier(request.TableName?.Trim(), nameof(request));
+        var safePk = SqlIdentifierValidator.ValidateIdentifier(request.PrimaryKeyColumn?.Trim(), nameof(request));
         var effectiveSchema = ResolveEffectiveSchema(request.Dialect, request.SchemaName);
         if (!string.IsNullOrWhiteSpace(effectiveSchema))
         {
@@ -43,29 +48,66 @@ public sealed class ScanOrchestrator(
             throw new ArgumentException("At least one validation rule (--not-null or --unique) is required.");
         }
 
+        dialect.QuoteIdentifier(safeTable);
+        dialect.QuoteIdentifier(safePk);
+        if (!string.IsNullOrWhiteSpace(effectiveSchema))
+        {
+            dialect.QuoteIdentifier(effectiveSchema);
+        }
+
+        foreach (var col in notNullColumns)
+        {
+            dialect.QuoteIdentifier(col);
+        }
+
+        foreach (var col in uniqueColumns)
+        {
+            dialect.QuoteIdentifier(col);
+        }
+
+        dialect.ValidateConnectionString(request.ConnectionString);
+
+        var configName = ResolveConfigurationName(request.Name, effectiveSchema, safeTable, nameof(request));
+
         var scalarRules = notNullColumns
-            .Select(col => (ScalarRuleDefinition)new NotNullOrEmptyRule($"not_null:{col}", col, Severity.High))
+            .Select(col => (ScalarRuleDefinition)new NotNullOrEmptyRule(BuildSafeRuleId("not_null", col), col, Severity.High))
             .ToArray();
 
         var relationalRules = uniqueColumns
-            .Select(col => (RelationalRuleDefinition)new UniqueColumnRule($"unique:{col}", col, Severity.High))
+            .Select(col => (RelationalRuleDefinition)new UniqueColumnRule(BuildSafeRuleId("unique", col), col, Severity.High))
             .ToArray();
 
         var rulesMetadataJson = JsonSerializer.Serialize(
             new { notNullColumns, uniqueColumns },
             SerializerOptions);
 
-        var configuration = new ValidationConfiguration
+        var configuration = await dbContext.ValidationConfigurations
+            .FirstOrDefaultAsync(
+                vc => vc.Name == configName
+                      && vc.Dialect == request.Dialect
+                      && vc.SourceIdentifier == request.SourceIdentifier
+                      && vc.SchemaName == effectiveSchema
+                      && vc.TableName == safeTable
+                      && vc.PrimaryKeyColumn == safePk
+                      && vc.IsPrimaryKeyPii == request.IsPrimaryKeyPii
+                      && vc.RulesJson == rulesMetadataJson,
+                cancellationToken);
+
+        if (configuration is null)
         {
-            Name = string.IsNullOrWhiteSpace(request.Name) ? $"{effectiveSchema}.{safeTable}" : request.Name.Trim(),
-            Dialect = request.Dialect,
-            SourceIdentifier = request.SourceIdentifier,
-            SchemaName = effectiveSchema,
-            TableName = safeTable,
-            PrimaryKeyColumn = safePk,
-            IsPrimaryKeyPii = request.IsPrimaryKeyPii,
-            RulesJson = rulesMetadataJson
-        };
+            configuration = new ValidationConfiguration
+            {
+                Name = configName,
+                Dialect = request.Dialect,
+                SourceIdentifier = request.SourceIdentifier,
+                SchemaName = effectiveSchema,
+                TableName = safeTable,
+                PrimaryKeyColumn = safePk,
+                IsPrimaryKeyPii = request.IsPrimaryKeyPii,
+                RulesJson = rulesMetadataJson
+            };
+            dbContext.ValidationConfigurations.Add(configuration);
+        }
 
         var run = new ValidationRunIdentifier
         {
@@ -76,9 +118,12 @@ public sealed class ScanOrchestrator(
             Status = ValidationRunStatus.Running
         };
 
-        dbContext.ValidationConfigurations.Add(configuration);
         dbContext.ValidationRuns.Add(run);
         await dbContext.SaveChangesAsync(cancellationToken);
+
+        using var scanTimeoutCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+        scanTimeoutCts.CancelAfter(TimeSpan.FromSeconds(dialect.DefaultCommandTimeoutSeconds));
+        var scanCt = scanTimeoutCts.Token;
 
         try
         {
@@ -91,8 +136,23 @@ public sealed class ScanOrchestrator(
                 safePk,
                 request.IsPrimaryKeyPii);
 
-            var scalarResult = await scalarExecutor.ExecuteAsync(target, scalarRules, fingerprinter, cancellationToken);
-            var relationalResult = await relationalExecutor.ExecuteAsync(target, relationalRules, fingerprinter, cancellationToken);
+            await using var connection = await dialect.OpenReadOnlyConnectionAsync(request.ConnectionString, scanCt);
+            await using var transaction = await dialect.BeginReadOnlyTransactionAsync(connection, scanCt);
+
+            var scalarResult = await scalarExecutor.ExecuteAsync(
+                target,
+                scalarRules,
+                fingerprinter,
+                connection,
+                transaction,
+                scanCt);
+            var relationalResult = await relationalExecutor.ExecuteAsync(
+                target,
+                relationalRules,
+                fingerprinter,
+                connection,
+                transaction,
+                scanCt);
 
             var totalRecords = scalarRules.Length > 0 ? scalarResult.TotalRows : relationalResult.TotalRows;
             var allIssues = scalarResult.Issues.Concat(relationalResult.Issues).ToArray();
@@ -146,7 +206,7 @@ public sealed class ScanOrchestrator(
                     i.Locators.Count,
                     i.Description)).ToArray());
         }
-        catch
+        catch (Exception ex)
         {
             dbContext.ChangeTracker.Clear();
 
@@ -170,8 +230,52 @@ public sealed class ScanOrchestrator(
                         .SetProperty(r => r.TotalRecords, 0L),
                     CancellationToken.None);
 
+            if (ex is OperationCanceledException oce
+                && scanTimeoutCts.IsCancellationRequested
+                && !cancellationToken.IsCancellationRequested)
+            {
+                throw new TimeoutException(
+                    $"Target database scan exceeded the {dialect.DefaultCommandTimeoutSeconds}s timeout.",
+                    oce);
+            }
+
             throw;
         }
+    }
+
+    private static string ResolveConfigurationName(
+        string? requestedName,
+        string effectiveSchema,
+        string safeTable,
+        string paramName)
+    {
+        if (!string.IsNullOrWhiteSpace(requestedName))
+        {
+            var trimmed = requestedName.Trim();
+            if (trimmed.Length > 200)
+            {
+                throw new ArgumentException(
+                    "Validation configuration name cannot exceed 200 characters.",
+                    paramName);
+            }
+
+            return trimmed;
+        }
+
+        var defaultName = $"{effectiveSchema}.{safeTable}";
+        return defaultName.Length <= 200 ? defaultName : defaultName[..200];
+    }
+
+    private static string BuildSafeRuleId(string prefix, string column)
+    {
+        var candidate = $"{prefix}:{column}";
+        if (candidate.Length <= 128)
+        {
+            return candidate;
+        }
+
+        var hash = Convert.ToHexStringLower(SHA256.HashData(Encoding.UTF8.GetBytes(column)))[..16];
+        return $"{prefix}:{column[..Math.Min(column.Length, 96)]}#{hash}";
     }
 
     private static string ResolveEffectiveSchema(DatabaseDialect dialect, string? schemaName)
@@ -197,10 +301,15 @@ public sealed class ScanOrchestrator(
         }
 
         var result = new List<string>(columns.Count);
-        var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        var seen = new HashSet<string>(StringComparer.Ordinal);
         foreach (var rawCol in columns)
         {
-            var safe = SqlIdentifierValidator.ValidateIdentifier(rawCol, nameof(columns));
+            if (string.IsNullOrWhiteSpace(rawCol))
+            {
+                continue;
+            }
+
+            var safe = SqlIdentifierValidator.ValidateIdentifier(rawCol.Trim(), nameof(columns));
             if (seen.Add(safe))
             {
                 result.Add(safe);

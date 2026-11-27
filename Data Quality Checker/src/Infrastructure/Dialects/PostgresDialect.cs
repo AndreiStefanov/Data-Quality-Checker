@@ -1,7 +1,9 @@
 using System.Data;
 using System.Data.Common;
 using System.Globalization;
+using System.Text;
 using Dapper;
+using DataQualityChecker.Application.Validation;
 using DataQualityChecker.Domain.Enums;
 using DataQualityChecker.Domain.Security;
 using Npgsql;
@@ -14,8 +16,28 @@ namespace DataQualityChecker.Infrastructure.Dialects;
 public sealed class PostgresDialect : AnsiSqlDialectBase
 {
     public const string ReadOnlyTransactionSql = "SET TRANSACTION READ ONLY;";
+    public const int MaxIdentifierByteLength = 63;
 
     public override DatabaseDialect Dialect => DatabaseDialect.PostgreSql;
+
+    public override string QuoteIdentifier(string identifier)
+    {
+        var validated = SqlIdentifierValidator.ValidateIdentifier(identifier, nameof(identifier));
+        if (Encoding.UTF8.GetByteCount(validated) > MaxIdentifierByteLength)
+        {
+            throw new ArgumentException(
+                $"PostgreSQL identifier '{validated}' exceeds the {MaxIdentifierByteLength}-byte limit.",
+                nameof(identifier));
+        }
+
+        return $"\"{validated}\"";
+    }
+
+    public override void ValidateConnectionString(string connectionString)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(connectionString);
+        _ = new NpgsqlConnectionStringBuilder(connectionString);
+    }
 
     public override string FormatTableName(string? schemaName, string tableName)
     {
@@ -53,6 +75,8 @@ public sealed class PostgresDialect : AnsiSqlDialectBase
         IReadOnlyList<string> samplePks,
         int limit,
         int commandTimeoutSeconds,
+        string? additionalFailurePredicateSql = null,
+        string? uniqueColumnName = null,
         CancellationToken cancellationToken = default)
     {
         ArgumentNullException.ThrowIfNull(connection);
@@ -61,6 +85,7 @@ public sealed class PostgresDialect : AnsiSqlDialectBase
         var effectiveSchema = string.IsNullOrWhiteSpace(schemaName) ? "public" : schemaName;
         var formattedTable = FormatTableName(effectiveSchema, tableName);
         var quotedPk = QuoteIdentifier(primaryKeyColumn);
+        var quotedUniqueColumn = string.IsNullOrWhiteSpace(uniqueColumnName) ? null : QuoteIdentifier(uniqueColumnName);
 
         const string typeLookupSql = """
             SELECT COALESCE(bt.typname, t.typname)
@@ -90,7 +115,14 @@ public sealed class PostgresDialect : AnsiSqlDialectBase
                 commandTimeout: commandTimeoutSeconds,
                 cancellationToken: cancellationToken));
 
-        return BuildTypedPostgresPreviewByPrimaryKeys(formattedTable, quotedPk, pgTypeName, samplePks, limit);
+        return BuildTypedPostgresPreviewByPrimaryKeys(
+            formattedTable,
+            quotedPk,
+            pgTypeName,
+            samplePks,
+            limit,
+            additionalFailurePredicateSql,
+            quotedUniqueColumn);
     }
 
     public static (string Sql, object Parameters) BuildTypedPostgresPreviewByPrimaryKeys(
@@ -98,27 +130,27 @@ public sealed class PostgresDialect : AnsiSqlDialectBase
         string quotedPk,
         string? pgTypeName,
         IReadOnlyList<string> samplePks,
-        int limit)
+        int limit,
+        string? additionalFailurePredicateSql = null,
+        string? quotedUniqueColumn = null)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(formattedTable);
         ArgumentException.ThrowIfNullOrWhiteSpace(quotedPk);
         ArgumentNullException.ThrowIfNull(samplePks);
 
-        var directSql = $"""
-            SELECT *
-            FROM {formattedTable}
-            WHERE {quotedPk} IN @PrimaryKeys
-            ORDER BY {quotedPk} ASC
-            LIMIT @Limit;
-            """;
+        var directSql = BuildFilteredPreviewByPrimaryKeysSql(
+            formattedTable,
+            quotedPk,
+            $"{quotedPk} IN @PrimaryKeys",
+            additionalFailurePredicateSql,
+            quotedUniqueColumn);
 
-        var textFallbackSql = $"""
-            SELECT *
-            FROM {formattedTable}
-            WHERE CAST({quotedPk} AS TEXT) IN @PrimaryKeys
-            ORDER BY {quotedPk} ASC
-            LIMIT @Limit;
-            """;
+        var textFallbackSql = BuildFilteredPreviewByPrimaryKeysSql(
+            formattedTable,
+            quotedPk,
+            $"CAST({quotedPk} AS TEXT) IN @PrimaryKeys",
+            additionalFailurePredicateSql,
+            quotedUniqueColumn);
 
         var normalizedType = pgTypeName?.Trim().ToLowerInvariant();
         switch (normalizedType)
@@ -202,17 +234,31 @@ public sealed class PostgresDialect : AnsiSqlDialectBase
         return samplePks.Count > 0;
     }
 
-    public override async Task<DbConnection> OpenReadOnlyConnectionAsync(
+    public static NpgsqlConnectionStringBuilder BuildReadOnlyConnectionBuilder(
         string connectionString,
-        CancellationToken cancellationToken = default)
+        int timeoutSeconds)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(connectionString);
 
         var builder = new NpgsqlConnectionStringBuilder(connectionString);
-        if (builder.CommandTimeout == 0 || builder.CommandTimeout > DefaultCommandTimeoutSeconds)
+        if (builder.Timeout == 0 || builder.Timeout > timeoutSeconds)
         {
-            builder.CommandTimeout = DefaultCommandTimeoutSeconds;
+            builder.Timeout = timeoutSeconds;
         }
+
+        if (builder.CommandTimeout == 0 || builder.CommandTimeout > timeoutSeconds)
+        {
+            builder.CommandTimeout = timeoutSeconds;
+        }
+
+        return builder;
+    }
+
+    public override async Task<DbConnection> OpenReadOnlyConnectionAsync(
+        string connectionString,
+        CancellationToken cancellationToken = default)
+    {
+        var builder = BuildReadOnlyConnectionBuilder(connectionString, DefaultCommandTimeoutSeconds);
 
         var connection = new NpgsqlConnection(builder.ConnectionString);
         try
@@ -233,7 +279,7 @@ public sealed class PostgresDialect : AnsiSqlDialectBase
     {
         ArgumentNullException.ThrowIfNull(connection);
 
-        var transaction = await connection.BeginTransactionAsync(IsolationLevel.ReadCommitted, cancellationToken);
+        var transaction = await connection.BeginTransactionAsync(IsolationLevel.RepeatableRead, cancellationToken);
         try
         {
             await using var cmd = connection.CreateCommand();

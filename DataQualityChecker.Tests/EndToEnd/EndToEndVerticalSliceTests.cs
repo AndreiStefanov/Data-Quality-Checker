@@ -1,5 +1,7 @@
 using System.Net;
+using System.Net.Http.Headers;
 using System.Net.Http.Json;
+using System.Text;
 using System.Text.Json;
 using System.Text.Json.Serialization;
 using DataQualityChecker.Application.Orchestration;
@@ -417,6 +419,299 @@ public sealed class EndToEndVerticalSliceTests : IAsyncLifetime
         finally
         {
             Environment.SetEnvironmentVariable("DQC_TARGET_BAD_CONN", null);
+        }
+    }
+
+    [Fact]
+    public async Task ApiPreview_SupportsChunkedJsonAndRejectsUnsupportedChunkedMediaType()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        await using var factory = CreateFactory(disableLivePreview: false);
+        using var client = factory.CreateClient();
+
+        using var scanMsg = new HttpRequestMessage(HttpMethod.Post, "/api/v1/scans")
+        {
+            Content = JsonContent.Create(new RunScanHttpRequest(
+                "Chunked Preview Target",
+                DatabaseDialect.Sqlite,
+                ConnectionEnvVar: null,
+                SchemaName: "main",
+                TableName: "customers",
+                PrimaryKeyColumn: "id",
+                UniqueColumns: ["tax_id"]))
+        };
+        scanMsg.Headers.Add(ConnectionStringResolver.TargetConnectionHeaderName, _targetConnStr);
+
+        var scanRes = await client.SendAsync(scanMsg, ct);
+        scanRes.EnsureSuccessStatusCode();
+        var summary = await scanRes.Content.ReadFromJsonAsync<ScanRunSummary>(JsonOptions, ct);
+        summary.ShouldNotBeNull();
+        var issueId = summary.Issues[0].IssueId;
+
+        using var chunkedJsonContent = new ChunkedStreamContent("""{"unmask":true}""", "application/json");
+        chunkedJsonContent.Headers.ContentLength.ShouldBeNull();
+
+        using var chunkedPreviewReq = new HttpRequestMessage(
+            HttpMethod.Post,
+            $"/api/v1/runs/{summary.RunId}/issues/{issueId}/preview")
+        {
+            Content = chunkedJsonContent
+        };
+        chunkedPreviewReq.Headers.TransferEncodingChunked = true;
+        chunkedPreviewReq.Headers.Add(ConnectionStringResolver.TargetConnectionHeaderName, _targetConnStr);
+
+        var chunkedPreviewRes = await client.SendAsync(chunkedPreviewReq, ct);
+        chunkedPreviewRes.StatusCode.ShouldBe(HttpStatusCode.OK);
+        chunkedPreviewRes.Headers.CacheControl?.NoStore.ShouldBeTrue();
+        var previewPayload = await chunkedPreviewRes.Content.ReadFromJsonAsync<IssuePreviewResult>(JsonOptions, ct);
+        previewPayload.ShouldNotBeNull();
+        previewPayload.Masked.ShouldBeFalse();
+        previewPayload.Rows[0]["tax_id"]?.ToString().ShouldBe("RO123456");
+
+        using var chunkedTextContent = new ChunkedStreamContent("unmask=true", "text/plain");
+        chunkedTextContent.Headers.ContentLength.ShouldBeNull();
+
+        using var textReq = new HttpRequestMessage(
+            HttpMethod.Post,
+            $"/api/v1/runs/{summary.RunId}/issues/{issueId}/preview")
+        {
+            Content = chunkedTextContent
+        };
+        textReq.Headers.TransferEncodingChunked = true;
+        textReq.Headers.Add(ConnectionStringResolver.TargetConnectionHeaderName, _targetConnStr);
+
+        var textRes = await client.SendAsync(textReq, ct);
+        textRes.StatusCode.ShouldBe(HttpStatusCode.UnsupportedMediaType);
+        textRes.Headers.CacheControl?.NoStore.ShouldBeTrue();
+
+        using var badJsonContent = new ChunkedStreamContent("{invalid", "application/json");
+        using var badJsonReq = new HttpRequestMessage(
+            HttpMethod.Post,
+            $"/api/v1/runs/{summary.RunId}/issues/{issueId}/preview")
+        {
+            Content = badJsonContent
+        };
+        badJsonReq.Headers.TransferEncodingChunked = true;
+        badJsonReq.Headers.Add(ConnectionStringResolver.TargetConnectionHeaderName, _targetConnStr);
+
+        var badJsonRes = await client.SendAsync(badJsonReq, ct);
+        badJsonRes.StatusCode.ShouldBe(HttpStatusCode.BadRequest);
+        badJsonRes.Headers.CacheControl?.NoStore.ShouldBeTrue();
+    }
+
+    [Fact]
+    public async Task ApiScan_RejectsUnsupportedDialectWithoutPersistingState_MapsMissingTableTo422_AndReusesConfiguration()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        await using var factory = CreateFactory(disableLivePreview: false);
+        using var client = factory.CreateClient();
+
+        // 1. Unsupported dialect "mssql" -> 400 and 0 rows persisted in dqc.db
+        using var mssqlReq = new HttpRequestMessage(HttpMethod.Post, "/api/v1/scans")
+        {
+            Content = new StringContent(
+                """
+                {
+                  "name": "Mssql Rejected",
+                  "dialect": "mssql",
+                  "tableName": "customers",
+                  "primaryKeyColumn": "id",
+                  "notNullColumns": ["email"]
+                }
+                """,
+                Encoding.UTF8,
+                "application/json")
+        };
+        mssqlReq.Headers.Add(ConnectionStringResolver.TargetConnectionHeaderName, _targetConnStr);
+
+        var mssqlRes = await client.SendAsync(mssqlReq, ct);
+        mssqlRes.StatusCode.ShouldBe(HttpStatusCode.BadRequest);
+        mssqlRes.Headers.CacheControl?.NoStore.ShouldBeTrue();
+
+        await using (var stateConn = new SqliteConnection(_stateConnStr))
+        {
+            await stateConn.OpenAsync(ct);
+            await using var cfgCountCmd = stateConn.CreateCommand();
+            cfgCountCmd.CommandText = "SELECT COUNT(*) FROM ValidationConfigurations;";
+            Convert.ToInt64(await cfgCountCmd.ExecuteScalarAsync(ct)).ShouldBe(0L);
+
+            await using var runCountCmd = stateConn.CreateCommand();
+            runCountCmd.CommandText = "SELECT COUNT(*) FROM ValidationRuns;";
+            Convert.ToInt64(await runCountCmd.ExecuteScalarAsync(ct)).ShouldBe(0L);
+        }
+
+        // 2. Missing table -> 422 ProblemDetails (not 500)
+        using var missingTableReq = new HttpRequestMessage(HttpMethod.Post, "/api/v1/scans")
+        {
+            Content = new StringContent(
+                """
+                {
+                  "name": "Missing Table Test",
+                  "dialect": "sqlite",
+                  "tableName": "nonexistent_table",
+                  "primaryKeyColumn": "id",
+                  "notNullColumns": ["email"]
+                }
+                """,
+                Encoding.UTF8,
+                "application/json")
+        };
+        missingTableReq.Headers.Add(ConnectionStringResolver.TargetConnectionHeaderName, _targetConnStr);
+
+        var missingTableRes = await client.SendAsync(missingTableReq, ct);
+        missingTableRes.StatusCode.ShouldBe(HttpStatusCode.UnprocessableEntity);
+        missingTableRes.Headers.CacheControl?.NoStore.ShouldBeTrue();
+        using (var doc = JsonDocument.Parse(await missingTableRes.Content.ReadAsStringAsync(ct)))
+        {
+            doc.RootElement.GetProperty("status").GetInt32().ShouldBe(422);
+            doc.RootElement.GetProperty("title").GetString().ShouldBe("Target database error");
+        }
+
+        // 3. Scanning customers twice with identical parameters reuses ConfigurationId
+        var firstSummary = await PostCustomerScanAsync(client, ct);
+        var secondSummary = await PostCustomerScanAsync(client, ct);
+
+        secondSummary.ConfigurationId.ShouldBe(firstSummary.ConfigurationId);
+        secondSummary.RunId.ShouldNotBe(firstSummary.RunId);
+
+        await using (var stateConn = new SqliteConnection(_stateConnStr))
+        {
+            await stateConn.OpenAsync(ct);
+            await using var cfgCountCmd = stateConn.CreateCommand();
+            cfgCountCmd.CommandText = "SELECT COUNT(*) FROM ValidationConfigurations WHERE TableName = 'customers';";
+            Convert.ToInt64(await cfgCountCmd.ExecuteScalarAsync(ct)).ShouldBe(1L);
+
+            await using var runCountCmd = stateConn.CreateCommand();
+            runCountCmd.CommandText = "SELECT COUNT(*) FROM ValidationRuns WHERE Status = 'Completed';";
+            Convert.ToInt64(await runCountCmd.ExecuteScalarAsync(ct)).ShouldBe(2L);
+        }
+    }
+
+    [Fact]
+    public async Task ApiScan_AcceptsDialectAliases_TrimsInputs_AndRejectsDualHeaderAndEnvConnection()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        Environment.SetEnvironmentVariable("DQC_TARGET_SUBSCRIBERS", _targetConnStr);
+
+        await using var factory = CreateFactory(disableLivePreview: false);
+        using var client = factory.CreateClient();
+
+        // 1. Raw JSON "dialect": "postgres" binds cleanly to PostgreSql (fails on missing connection, not JSON binding)
+        var pgNoConnRes = await client.PostAsync(
+            "/api/v1/scans",
+            new StringContent(
+                """
+                {
+                  "dialect": "postgres",
+                  "tableName": "customers",
+                  "primaryKeyColumn": "id",
+                  "notNullColumns": ["email"]
+                }
+                """,
+                Encoding.UTF8,
+                "application/json"),
+            ct);
+
+        pgNoConnRes.StatusCode.ShouldBe(HttpStatusCode.BadRequest);
+        var pgNoConnBody = await pgNoConnRes.Content.ReadAsStringAsync(ct);
+        pgNoConnBody.ShouldContain("Target connection");
+
+        // 2. Raw JSON "dialect": "sqlite" with padded identifiers/columns succeeds and trims
+        using var trimmedReq = new HttpRequestMessage(HttpMethod.Post, "/api/v1/scans")
+        {
+            Content = new StringContent(
+                """
+                {
+                  "name": "  Trimmed Alias Scan  ",
+                  "dialect": "sqlite",
+                  "tableName": " customers ",
+                  "primaryKeyColumn": " id ",
+                  "notNullColumns": [" email ", "   "]
+                }
+                """,
+                Encoding.UTF8,
+                "application/json")
+        };
+        trimmedReq.Headers.Add(ConnectionStringResolver.TargetConnectionHeaderName, _targetConnStr);
+
+        var trimmedRes = await client.SendAsync(trimmedReq, ct);
+        trimmedRes.StatusCode.ShouldBe(HttpStatusCode.OK);
+        var trimmedSummary = await trimmedRes.Content.ReadFromJsonAsync<ScanRunSummary>(JsonOptions, ct);
+        trimmedSummary.ShouldNotBeNull();
+        trimmedSummary.TableName.ShouldBe("customers");
+        trimmedSummary.Issues.Count.ShouldBe(1);
+        trimmedSummary.Issues[0].ColumnName.ShouldBe("email");
+
+        // 3. Dual X-Dqc-Target-Connection header + ConnectionEnvVar returns 400
+        using var dualReq = new HttpRequestMessage(HttpMethod.Post, "/api/v1/scans")
+        {
+            Content = JsonContent.Create(new RunScanHttpRequest(
+                "Dual Connection Test",
+                DatabaseDialect.Sqlite,
+                ConnectionEnvVar: "DQC_TARGET_SUBSCRIBERS",
+                SchemaName: "main",
+                TableName: "customers",
+                PrimaryKeyColumn: "id",
+                NotNullColumns: ["email"]))
+        };
+        dualReq.Headers.Add(ConnectionStringResolver.TargetConnectionHeaderName, _targetConnStr);
+
+        var dualRes = await client.SendAsync(dualReq, ct);
+        dualRes.StatusCode.ShouldBe(HttpStatusCode.BadRequest);
+        dualRes.Headers.CacheControl?.NoStore.ShouldBeTrue();
+        var dualBody = await dualRes.Content.ReadAsStringAsync(ct);
+        dualBody.ShouldContain("not both");
+    }
+
+    private async Task<ScanRunSummary> PostCustomerScanAsync(HttpClient client, CancellationToken ct)
+    {
+        using var req = new HttpRequestMessage(HttpMethod.Post, "/api/v1/scans")
+        {
+            Content = JsonContent.Create(new RunScanHttpRequest(
+                "Customers Reuse Test",
+                DatabaseDialect.Sqlite,
+                ConnectionEnvVar: null,
+                SchemaName: "main",
+                TableName: "customers",
+                PrimaryKeyColumn: "id",
+                NotNullColumns: ["email"]))
+        };
+        req.Headers.Add(ConnectionStringResolver.TargetConnectionHeaderName, _targetConnStr);
+
+        var res = await client.SendAsync(req, ct);
+        res.StatusCode.ShouldBe(HttpStatusCode.OK);
+        var summary = await res.Content.ReadFromJsonAsync<ScanRunSummary>(JsonOptions, ct);
+        summary.ShouldNotBeNull();
+        return summary;
+    }
+
+    private sealed class ChunkedStreamContent : HttpContent
+    {
+        private readonly byte[] _bytes;
+
+        public ChunkedStreamContent(string body, string mediaType)
+        {
+            _bytes = Encoding.UTF8.GetBytes(body);
+            Headers.ContentType = new MediaTypeHeaderValue(mediaType);
+        }
+
+        protected override async Task SerializeToStreamAsync(Stream stream, TransportContext? context)
+        {
+            var midpoint = _bytes.Length / 2;
+            if (midpoint > 0)
+            {
+                await stream.WriteAsync(_bytes.AsMemory(0, midpoint));
+                await stream.FlushAsync();
+            }
+
+            await stream.WriteAsync(_bytes.AsMemory(midpoint));
+            await stream.FlushAsync();
+        }
+
+        protected override bool TryComputeLength(out long length)
+        {
+            length = 0;
+            return false;
         }
     }
 

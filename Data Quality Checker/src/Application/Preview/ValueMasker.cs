@@ -1,4 +1,5 @@
 using System.Globalization;
+using System.Text;
 using DataQualityChecker.Domain.Security;
 
 namespace DataQualityChecker.Application.Preview;
@@ -27,10 +28,12 @@ public static class ValueMasker
                 continue;
             }
 
-            var isPrimaryKeyColumn = string.Equals(column, primaryKeyColumn, StringComparison.OrdinalIgnoreCase);
+            var isPrimaryKeyColumn = IsPrimaryKeyColumnMatch(column, primaryKeyColumn);
             if (isPrimaryKeyColumn)
             {
-                var isSurrogateCandidate = !isPrimaryKeyPii && !PiiKeyGuard.IsPiiColumnName(column);
+                var isSurrogateCandidate = !isPrimaryKeyPii
+                    && !PiiKeyGuard.IsPiiColumnName(primaryKeyColumn)
+                    && !PiiKeyGuard.IsPiiColumnName(column);
                 if (normalized is string pkStr)
                 {
                     result[column] = isSurrogateCandidate && PiiKeyGuard.IsSafeSurrogatePkValue(pkStr, primaryKeyColumn)
@@ -211,4 +214,40 @@ public static class ValueMasker
         bool => value,
         _ => "***"
     };
+
+    /// <summary>
+    /// Matches primary key column names case-insensitively, including PostgreSQL's 63-UTF8-byte
+    /// identifier truncation when the configured PK column name exceeds 63 UTF-8 bytes.
+    /// </summary>
+    internal static bool IsPrimaryKeyColumnMatch(string column, string primaryKeyColumn)
+    {
+        if (string.Equals(column, primaryKeyColumn, StringComparison.OrdinalIgnoreCase))
+        {
+            return true;
+        }
+
+        if (Encoding.UTF8.GetByteCount(primaryKeyColumn) <= 63 || Encoding.UTF8.GetByteCount(column) != 63)
+        {
+            return false;
+        }
+
+        var byteCount = 0;
+        var charEnd = 0;
+        while (charEnd < primaryKeyColumn.Length)
+        {
+            var runeLen = char.IsHighSurrogate(primaryKeyColumn[charEnd]) && charEnd + 1 < primaryKeyColumn.Length && char.IsLowSurrogate(primaryKeyColumn[charEnd + 1])
+                ? 2
+                : 1;
+            var runeBytes = Encoding.UTF8.GetByteCount(primaryKeyColumn.AsSpan(charEnd, runeLen));
+            if (byteCount + runeBytes > 63)
+            {
+                break;
+            }
+
+            byteCount += runeBytes;
+            charEnd += runeLen;
+        }
+
+        return string.Equals(column, primaryKeyColumn[..charEnd], StringComparison.OrdinalIgnoreCase);
+    }
 }

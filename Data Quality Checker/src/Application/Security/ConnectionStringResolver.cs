@@ -18,6 +18,13 @@ public static class ConnectionStringResolver
         string? storedSourceIdentifier = null,
         string inlineLabel = "ephemeral-header")
     {
+        if (!string.IsNullOrWhiteSpace(inlineOrHeaderConnection)
+            && !string.IsNullOrWhiteSpace(explicitEnvVarName))
+        {
+            throw new ArgumentException(
+                "Provide either an inline/header target connection or a connection environment variable, not both.");
+        }
+
         if (!string.IsNullOrWhiteSpace(inlineOrHeaderConnection))
         {
             return new ResolvedConnection(inlineOrHeaderConnection, inlineLabel);

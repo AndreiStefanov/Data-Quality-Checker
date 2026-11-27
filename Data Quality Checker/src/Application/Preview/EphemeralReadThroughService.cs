@@ -56,59 +56,81 @@ public sealed class EphemeralReadThroughService(
             config.SourceIdentifier);
 
         var dialect = dialectFactory.GetDialect(run.Dialect);
-        await using var connection = await dialect.OpenReadOnlyConnectionAsync(resolved.ConnectionString, cancellationToken);
-        await using var transaction = await dialect.BeginReadOnlyTransactionAsync(connection, cancellationToken);
+        using var timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+        timeoutCts.CancelAfter(TimeSpan.FromSeconds(PreviewTimeoutSeconds));
+        var previewCt = timeoutCts.Token;
 
         IEnumerable<dynamic> rawRows;
-        if (issue.LocatorStrategy == LocatorStrategy.SurrogatePkSample)
+        try
         {
-            var samplePks = issue.Locators
-                .Select(l => l.SurrogatePkValue)
-                .Where(pk => !string.IsNullOrWhiteSpace(pk))
-                .Cast<string>()
-                .Take(MaxPreviewRows)
-                .ToArray();
+            await using var connection = await dialect.OpenReadOnlyConnectionAsync(resolved.ConnectionString, previewCt);
+            await using var transaction = await dialect.BeginReadOnlyTransactionAsync(connection, previewCt);
 
-            if (samplePks.Length == 0)
+            if (issue.LocatorStrategy == LocatorStrategy.SurrogatePkSample)
             {
-                return new IssuePreviewResult(
-                    run.Id,
-                    issue.Id,
-                    issue.LocatorStrategy,
-                    Masked: !request.Unmask,
+                var samplePks = issue.Locators
+                    .Select(l => l.SurrogatePkValue)
+                    .Where(pk => !string.IsNullOrWhiteSpace(pk))
+                    .Cast<string>()
+                    .ToArray();
+
+                if (samplePks.Length == 0)
+                {
+                    return new IssuePreviewResult(
+                        run.Id,
+                        issue.Id,
+                        issue.LocatorStrategy,
+                        Masked: !request.Unmask,
+                        MaxPreviewRows,
+                        []);
+                }
+
+                var ruleType = ResolveRuleType(issue);
+                var additionalFailurePredicateSql = ruleType == nameof(NotNullOrEmptyRule)
+                    ? dialect.BuildNotNullOrEmptyPredicate(issue.ColumnName)
+                    : null;
+                var uniqueColumnName = ruleType == nameof(UniqueColumnRule)
+                    ? issue.ColumnName
+                    : null;
+
+                var (sql, parameters) = await dialect.PreparePreviewByPrimaryKeysAsync(
+                    connection,
+                    transaction,
+                    run.SchemaName,
+                    issue.TableName,
+                    config.PrimaryKeyColumn,
+                    samplePks,
                     MaxPreviewRows,
-                    []);
+                    PreviewTimeoutSeconds,
+                    additionalFailurePredicateSql,
+                    uniqueColumnName,
+                    previewCt);
+
+                rawRows = await connection.QueryAsync(
+                    new CommandDefinition(
+                        sql,
+                        parameters,
+                        transaction: transaction,
+                        commandTimeout: PreviewTimeoutSeconds,
+                        cancellationToken: previewCt));
             }
-
-            var (sql, parameters) = await dialect.PreparePreviewByPrimaryKeysAsync(
-                connection,
-                transaction,
-                run.SchemaName,
-                issue.TableName,
-                config.PrimaryKeyColumn,
-                samplePks,
-                MaxPreviewRows,
-                PreviewTimeoutSeconds,
-                cancellationToken);
-
-            rawRows = await connection.QueryAsync(
-                new CommandDefinition(
-                    sql,
-                    parameters,
-                    transaction: transaction,
-                    commandTimeout: PreviewTimeoutSeconds,
-                    cancellationToken: cancellationToken));
+            else
+            {
+                var sql = BuildEphemeralPredicatePreviewSql(dialect, run.SchemaName, config.PrimaryKeyColumn, issue);
+                rawRows = await connection.QueryAsync(
+                    new CommandDefinition(
+                        sql,
+                        new { Limit = MaxPreviewRows },
+                        transaction: transaction,
+                        commandTimeout: PreviewTimeoutSeconds,
+                        cancellationToken: previewCt));
+            }
         }
-        else
+        catch (OperationCanceledException oce) when (timeoutCts.IsCancellationRequested && !cancellationToken.IsCancellationRequested)
         {
-            var sql = BuildEphemeralPredicatePreviewSql(dialect, run.SchemaName, config.PrimaryKeyColumn, issue);
-            rawRows = await connection.QueryAsync(
-                new CommandDefinition(
-                    sql,
-                    new { Limit = MaxPreviewRows },
-                    transaction: transaction,
-                    commandTimeout: PreviewTimeoutSeconds,
-                    cancellationToken: cancellationToken));
+            throw new TimeoutException(
+                $"Live preview exceeded the {PreviewTimeoutSeconds}s timeout.",
+                oce);
         }
 
         var effectiveIsPrimaryKeyPii = config.IsPrimaryKeyPii
@@ -138,10 +160,7 @@ public sealed class EphemeralReadThroughService(
         string primaryKeyColumn,
         FoundIssue issue)
     {
-        using var doc = JsonDocument.Parse(issue.RuleDefinitionJson);
-        var ruleType = doc.RootElement.TryGetProperty("ruleType", out var prop)
-            ? prop.GetString()
-            : null;
+        var ruleType = ResolveRuleType(issue);
 
         return ruleType switch
         {
@@ -160,6 +179,19 @@ public sealed class EphemeralReadThroughService(
             _ => throw new NotSupportedException(
                 $"Ephemeral live preview is not implemented for rule type '{ruleType ?? "unknown"}'.")
         };
+    }
+
+    private static string? ResolveRuleType(FoundIssue issue)
+    {
+        if (string.IsNullOrWhiteSpace(issue.RuleDefinitionJson))
+        {
+            return null;
+        }
+
+        using var doc = JsonDocument.Parse(issue.RuleDefinitionJson);
+        return doc.RootElement.TryGetProperty("ruleType", out var prop)
+            ? prop.GetString()
+            : null;
     }
 }
 

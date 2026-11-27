@@ -1,8 +1,10 @@
+using System.Data.Common;
 using System.Globalization;
 using System.Reflection;
 using DataQualityChecker.Application.Orchestration;
 using DataQualityChecker.Application.Validation;
 using DataQualityChecker.Domain.Security;
+using DataQualityChecker.Infrastructure.Dialects;
 using DataQualityChecker.Infrastructure.Persistence;
 using DataQualityChecker.Presentation.Cli;
 using Microsoft.Data.Sqlite;
@@ -32,12 +34,14 @@ public sealed class CliAndStartupExitCodeTests
         await db.Database.EnsureCreatedAsync(ct);
 
         var fingerprinter = new HmacFingerprinter("dqc-cli-test-hmac-secret-key-32b");
+        var dialectFactory = new SqlDialectFactory([new SqliteTargetDialect()]);
 
         // 1. ParseArgs error containing Password=...
         var argErrOut = new StringWriter(CultureInfo.InvariantCulture);
         var argErrWriter = new StringWriter(CultureInfo.InvariantCulture);
         var argOrchestrator = new ScanOrchestrator(
             db,
+            dialectFactory,
             new ThrowingScalarBatchExecutor(new InvalidOperationException("should not reach")),
             new FailingRelationalRuleExecutor(),
             fingerprinter);
@@ -59,6 +63,7 @@ public sealed class CliAndStartupExitCodeTests
         var secretRunErr = new StringWriter(CultureInfo.InvariantCulture);
         var secretRunOrchestrator = new ScanOrchestrator(
             db,
+            dialectFactory,
             new ThrowingScalarBatchExecutor(
                 new InvalidOperationException(
                     "Connection failed for Password=RunSecret99!; DETAIL: Key (email)=(alice@acme.com) already exists.")),
@@ -89,6 +94,7 @@ public sealed class CliAndStartupExitCodeTests
         var keywordErr = new StringWriter(CultureInfo.InvariantCulture);
         var keywordOrchestrator = new ScanOrchestrator(
             db,
+            dialectFactory,
             new ThrowingScalarBatchExecutor(new ArgumentException("Keyword not supported: 'secret123'.")),
             new FailingRelationalRuleExecutor(),
             fingerprinter);
@@ -291,6 +297,135 @@ public sealed class CliAndStartupExitCodeTests
         connNormalized.ShouldContain("Data Source=App_Data/custom.db");
     }
 
+    [Fact]
+    public async Task ProgramMain_ReturnsExitCode2_WhenBothConnectionAndConnectionEnvProvided()
+    {
+        var defaultStateDb = Path.Combine(Directory.GetCurrentDirectory(), "App_Data", "dqc.db");
+        var defaultExistedBefore = File.Exists(defaultStateDb);
+        var defaultLastWriteBefore = defaultExistedBefore ? File.GetLastWriteTimeUtc(defaultStateDb) : (DateTime?)null;
+
+        var originalError = Console.Error;
+        var errBuffer = new StringWriter(CultureInfo.InvariantCulture);
+
+        try
+        {
+            Console.SetError(errBuffer);
+
+            var exitCode = await InvokeProgramMainAsync(
+                [
+                    "scan",
+                    "--dialect", "sqlite",
+                    "--connection", "Data Source=:memory:",
+                    "--connection-env", "DQC_TARGET_SQLITE",
+                    "--table", "customers",
+                    "--pk", "id",
+                    "--not-null", "email"
+                ]);
+
+            exitCode.ShouldBe(2);
+            errBuffer.ToString().ShouldContain("not both");
+
+            if (!defaultExistedBefore)
+            {
+                File.Exists(defaultStateDb).ShouldBeFalse();
+            }
+            else
+            {
+                File.GetLastWriteTimeUtc(defaultStateDb).ShouldBe(defaultLastWriteBefore!.Value);
+            }
+        }
+        finally
+        {
+            Console.SetError(originalError);
+        }
+    }
+
+    [Fact]
+    public async Task ProgramMain_ExecutesEndToEndScan_WhenStateDbIsPlainFilePath()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        var tempDir = Path.Combine(Path.GetTempPath(), "dqc-cli-e2e-tests", Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(tempDir);
+
+        var targetDbPath = Path.Combine(tempDir, "target.db");
+        var stateDbPath = Path.Combine(tempDir, "state", "cli_plain_path.db");
+
+        await using (var targetConn = new SqliteConnection($"Data Source={targetDbPath}"))
+        {
+            await targetConn.OpenAsync(ct);
+            await using var cmd = targetConn.CreateCommand();
+            cmd.CommandText = """
+                CREATE TABLE customers (
+                    id INTEGER PRIMARY KEY,
+                    email TEXT NULL
+                );
+                INSERT INTO customers (id, email) VALUES
+                    (1, 'alice@acme.com'),
+                    (2, NULL);
+                """;
+            await cmd.ExecuteNonQueryAsync(ct);
+        }
+
+        var originalAspNetEnv = Environment.GetEnvironmentVariable("ASPNETCORE_ENVIRONMENT");
+        var originalDotNetEnv = Environment.GetEnvironmentVariable("DOTNET_ENVIRONMENT");
+        var originalHmac = Environment.GetEnvironmentVariable("DQC_HMAC_SECRET");
+        var originalSectionHmac = Environment.GetEnvironmentVariable("SECURITY__HMACSECRET");
+        var originalColonHmac = Environment.GetEnvironmentVariable("Security:HmacSecret");
+        var originalOut = Console.Out;
+        var originalError = Console.Error;
+        var outBuffer = new StringWriter(CultureInfo.InvariantCulture);
+        var errBuffer = new StringWriter(CultureInfo.InvariantCulture);
+
+        try
+        {
+            Environment.SetEnvironmentVariable("ASPNETCORE_ENVIRONMENT", "Development");
+            Environment.SetEnvironmentVariable("DOTNET_ENVIRONMENT", "Development");
+            Environment.SetEnvironmentVariable("DQC_HMAC_SECRET", "dqc-cli-test-hmac-secret-key-32b");
+            Environment.SetEnvironmentVariable("SECURITY__HMACSECRET", null);
+            Environment.SetEnvironmentVariable("Security:HmacSecret", null);
+            Console.SetOut(outBuffer);
+            Console.SetError(errBuffer);
+
+            var exitCode = await InvokeProgramMainAsync(
+                [
+                    "scan",
+                    "--dialect", "sqlite",
+                    "--connection", $"Data Source={targetDbPath}",
+                    "--table", "customers",
+                    "--pk", "id",
+                    "--not-null", "email",
+                    "--state-db", stateDbPath
+                ]);
+
+            exitCode.ShouldBe(1);
+            errBuffer.ToString().ShouldBeEmpty();
+            outBuffer.ToString().ShouldContain("ISSUES_FOUND (1)");
+            File.Exists(stateDbPath).ShouldBeTrue();
+
+            await using var stateConn = new SqliteConnection($"Data Source={stateDbPath};Mode=ReadOnly");
+            await stateConn.OpenAsync(ct);
+            await using var countCmd = stateConn.CreateCommand();
+            countCmd.CommandText = "SELECT COUNT(*) FROM ValidationRuns;";
+            var runCount = Convert.ToInt64(await countCmd.ExecuteScalarAsync(ct), CultureInfo.InvariantCulture);
+            runCount.ShouldBe(1L);
+        }
+        finally
+        {
+            Console.SetOut(originalOut);
+            Console.SetError(originalError);
+            Environment.SetEnvironmentVariable("ASPNETCORE_ENVIRONMENT", originalAspNetEnv);
+            Environment.SetEnvironmentVariable("DOTNET_ENVIRONMENT", originalDotNetEnv);
+            Environment.SetEnvironmentVariable("DQC_HMAC_SECRET", originalHmac);
+            Environment.SetEnvironmentVariable("SECURITY__HMACSECRET", originalSectionHmac);
+            Environment.SetEnvironmentVariable("Security:HmacSecret", originalColonHmac);
+            SqliteConnection.ClearAllPools();
+            if (Directory.Exists(tempDir))
+            {
+                Directory.Delete(tempDir, recursive: true);
+            }
+        }
+    }
+
     private static async Task<int> InvokeProgramMainAsync(string[] args)
     {
         var mainMethod = typeof(Program).GetMethod("<Main>$", BindingFlags.Static | BindingFlags.NonPublic);
@@ -316,6 +451,15 @@ public sealed class CliAndStartupExitCodeTests
             HmacFingerprinter fingerprinter,
             CancellationToken cancellationToken = default)
             => Task.FromException<RuleBatchResult>(exceptionToThrow);
+
+        public Task<RuleBatchResult> ExecuteAsync(
+            ValidationTarget target,
+            IReadOnlyList<ScalarRuleDefinition> rules,
+            HmacFingerprinter fingerprinter,
+            DbConnection connection,
+            DbTransaction? transaction,
+            CancellationToken cancellationToken = default)
+            => Task.FromException<RuleBatchResult>(exceptionToThrow);
     }
 
     private sealed class FailingRelationalRuleExecutor : IRelationalRuleExecutor
@@ -324,6 +468,15 @@ public sealed class CliAndStartupExitCodeTests
             ValidationTarget target,
             IReadOnlyList<RelationalRuleDefinition> rules,
             HmacFingerprinter fingerprinter,
+            CancellationToken cancellationToken = default)
+            => Task.FromException<RuleBatchResult>(new InvalidOperationException("Not expected to execute."));
+
+        public Task<RuleBatchResult> ExecuteAsync(
+            ValidationTarget target,
+            IReadOnlyList<RelationalRuleDefinition> rules,
+            HmacFingerprinter fingerprinter,
+            DbConnection connection,
+            DbTransaction? transaction,
             CancellationToken cancellationToken = default)
             => Task.FromException<RuleBatchResult>(new InvalidOperationException("Not expected to execute."));
     }

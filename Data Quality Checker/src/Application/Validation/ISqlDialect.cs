@@ -15,6 +15,8 @@ public interface ISqlDialect
 
     string QuoteIdentifier(string identifier);
 
+    void ValidateConnectionString(string connectionString);
+
     string FormatTableName(string? schemaName, string tableName);
 
     string BuildNotNullOrEmptyPredicate(string columnName);
@@ -66,6 +68,8 @@ public interface ISqlDialect
         IReadOnlyList<string> samplePks,
         int limit,
         int commandTimeoutSeconds,
+        string? additionalFailurePredicateSql = null,
+        string? uniqueColumnName = null,
         CancellationToken cancellationToken = default);
 
     string BuildPreviewByScalarPredicateSql(

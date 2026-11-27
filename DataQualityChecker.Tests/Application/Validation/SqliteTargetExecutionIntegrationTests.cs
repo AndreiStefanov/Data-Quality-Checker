@@ -1,3 +1,4 @@
+using System.Diagnostics;
 using DataQualityChecker.Application.Validation;
 using DataQualityChecker.Domain.Enums;
 using DataQualityChecker.Domain.Security;
@@ -459,5 +460,253 @@ public sealed class SqliteTargetExecutionIntegrationTests : IAsyncLifetime
         snowflakeResult.Issues[0].LocatorStrategy.ShouldBe(LocatorStrategy.SurrogatePkSample);
         snowflakeResult.Issues[0].Locators.Count.ShouldBe(PiiKeyGuard.MaxSampleLocators);
         snowflakeResult.Issues[0].Locators.ShouldAllBe(l => l.SurrogatePkValue != null);
+    }
+
+    [Fact]
+    public async Task NullPrimaryKeyRows_DowngradeToEphemeralPredicateOnly_AcrossBothExecutors()
+    {
+        var ct = TestContext.Current.CancellationToken;
+
+        await using (var conn = new SqliteConnection(_connectionString))
+        {
+            await conn.OpenAsync(ct);
+            await using var cmd = conn.CreateCommand();
+            cmd.CommandText = """
+                CREATE TABLE null_pk_only (
+                    id INTEGER NULL,
+                    email TEXT NULL,
+                    code TEXT NULL
+                );
+                INSERT INTO null_pk_only (id, email, code) VALUES
+                    (NULL, NULL, 'DUP'),
+                    (NULL, NULL, 'DUP');
+
+                CREATE TABLE mixed_null_pk (
+                    id INTEGER NULL,
+                    email TEXT NULL,
+                    code TEXT NULL
+                );
+                INSERT INTO mixed_null_pk (id, email, code) VALUES
+                    (1, NULL, 'DUP'),
+                    (NULL, NULL, 'DUP');
+                """;
+            await cmd.ExecuteNonQueryAsync(ct);
+        }
+
+        foreach (var tableName in new[] { "null_pk_only", "mixed_null_pk" })
+        {
+            var target = new ValidationTarget(
+                Guid.NewGuid(),
+                DatabaseDialect.Sqlite,
+                _connectionString,
+                "main",
+                tableName,
+                "id",
+                IsPrimaryKeyPii: false);
+
+            var scalarResult = await _scalarExecutor.ExecuteAsync(
+                target,
+                [new NotNullOrEmptyRule("r_email", "email")],
+                _fingerprinter,
+                ct);
+
+            scalarResult.Issues.Count.ShouldBe(1);
+            scalarResult.Issues[0].FailedCount.ShouldBe(2);
+            scalarResult.Issues[0].LocatorStrategy.ShouldBe(LocatorStrategy.EphemeralPredicateOnly);
+            scalarResult.Issues[0].Locators.ShouldAllBe(l => l.SurrogatePkValue == null);
+
+            var relationalResult = await _relationalExecutor.ExecuteAsync(
+                target,
+                [new UniqueColumnRule("r_code", "code")],
+                _fingerprinter,
+                ct);
+
+            relationalResult.Issues.Count.ShouldBe(1);
+            relationalResult.Issues[0].FailedCount.ShouldBe(2);
+            relationalResult.Issues[0].LocatorStrategy.ShouldBe(LocatorStrategy.EphemeralPredicateOnly);
+            relationalResult.Issues[0].Locators.ShouldAllBe(l => l.SurrogatePkValue == null);
+        }
+    }
+
+    [Fact]
+    public async Task DuplicatePrimaryKeys_UseDistinctSampling_AndOver100DuplicateGroupsRemainDeterministic()
+    {
+        var ct = TestContext.Current.CancellationToken;
+
+        await using (var conn = new SqliteConnection(_connectionString))
+        {
+            await conn.OpenAsync(ct);
+            await using var cmd = conn.CreateCommand();
+            cmd.CommandText = """
+                CREATE TABLE dup_pk_rows (
+                    id INTEGER NULL,
+                    email TEXT NULL,
+                    code TEXT NULL
+                );
+                CREATE TABLE deterministic_dups_a (
+                    id INTEGER PRIMARY KEY,
+                    code TEXT NOT NULL
+                );
+                CREATE TABLE deterministic_dups_b (
+                    id INTEGER PRIMARY KEY,
+                    code TEXT NOT NULL
+                );
+                """;
+            await cmd.ExecuteNonQueryAsync(ct);
+
+            await using var tx = (SqliteTransaction)await conn.BeginTransactionAsync(ct);
+
+            await using var insertDupPk = conn.CreateCommand();
+            insertDupPk.Transaction = tx;
+            insertDupPk.CommandText = "INSERT INTO dup_pk_rows (id, email, code) VALUES (@id, NULL, 'DUP');";
+            var dupIdParam = insertDupPk.Parameters.Add("@id", SqliteType.Integer);
+            for (var i = 0; i < 120; i++)
+            {
+                dupIdParam.Value = 1;
+                await insertDupPk.ExecuteNonQueryAsync(ct);
+            }
+            dupIdParam.Value = 2;
+            await insertDupPk.ExecuteNonQueryAsync(ct);
+
+            // Seed 120 duplicate groups in opposite order across tables A and B.
+            await using var insertA = conn.CreateCommand();
+            insertA.Transaction = tx;
+            insertA.CommandText = "INSERT INTO deterministic_dups_a (id, code) VALUES (@id, @code);";
+            var aId = insertA.Parameters.Add("@id", SqliteType.Integer);
+            var aCode = insertA.Parameters.Add("@code", SqliteType.Text);
+
+            await using var insertB = conn.CreateCommand();
+            insertB.Transaction = tx;
+            insertB.CommandText = "INSERT INTO deterministic_dups_b (id, code) VALUES (@id, @code);";
+            var bId = insertB.Parameters.Add("@id", SqliteType.Integer);
+            var bCode = insertB.Parameters.Add("@code", SqliteType.Text);
+
+            for (var g = 1; g <= 120; g++)
+            {
+                var codeVal = $"GRP-{g:000}";
+                aId.Value = g * 2 - 1;
+                aCode.Value = codeVal;
+                await insertA.ExecuteNonQueryAsync(ct);
+                aId.Value = g * 2;
+                await insertA.ExecuteNonQueryAsync(ct);
+            }
+
+            for (var g = 120; g >= 1; g--)
+            {
+                var codeVal = $"GRP-{g:000}";
+                bId.Value = g * 2;
+                bCode.Value = codeVal;
+                await insertB.ExecuteNonQueryAsync(ct);
+                bId.Value = g * 2 - 1;
+                await insertB.ExecuteNonQueryAsync(ct);
+            }
+
+            await tx.CommitAsync(ct);
+        }
+
+        var dupPkTarget = new ValidationTarget(
+            Guid.NewGuid(), DatabaseDialect.Sqlite, _connectionString, "main", "dup_pk_rows", "id", false);
+
+        var scalarDupPk = await _scalarExecutor.ExecuteAsync(
+            dupPkTarget, [new NotNullOrEmptyRule("r_email", "email")], _fingerprinter, ct);
+        scalarDupPk.Issues[0].Locators.Select(l => l.SurrogatePkValue).ShouldBe(["1", "2"]);
+
+        var relationalDupPk = await _relationalExecutor.ExecuteAsync(
+            dupPkTarget, [new UniqueColumnRule("r_code", "code")], _fingerprinter, ct);
+        relationalDupPk.Issues[0].Locators.Select(l => l.SurrogatePkValue).ShouldBe(["1", "2"]);
+
+        var detTargetA = new ValidationTarget(
+            Guid.NewGuid(), DatabaseDialect.Sqlite, _connectionString, "main", "deterministic_dups_a", "id", false);
+        var detTargetB = new ValidationTarget(
+            Guid.NewGuid(), DatabaseDialect.Sqlite, _connectionString, "main", "deterministic_dups_b", "id", false);
+
+        var resA = await _relationalExecutor.ExecuteAsync(
+            detTargetA, [new UniqueColumnRule("r_code", "code")], _fingerprinter, ct);
+        var resB = await _relationalExecutor.ExecuteAsync(
+            detTargetB, [new UniqueColumnRule("r_code", "code")], _fingerprinter, ct);
+
+        resA.Issues[0].Locators.Count.ShouldBe(PiiKeyGuard.MaxSampleLocators);
+        resB.Issues[0].Locators.Select(l => l.SurrogatePkValue)
+            .ShouldBe(resA.Issues[0].Locators.Select(l => l.SurrogatePkValue));
+    }
+
+    [Fact]
+    public async Task BusinessCentralColumnNames_ExecuteEndToEndOnSqlite()
+    {
+        var ct = TestContext.Current.CancellationToken;
+
+        await using (var conn = new SqliteConnection(_connectionString))
+        {
+            await conn.OpenAsync(ct);
+            await using var cmd = conn.CreateCommand();
+            cmd.CommandText = """
+                CREATE TABLE "BC Customer" (
+                    "No." TEXT PRIMARY KEY,
+                    "E-Mail" TEXT NULL,
+                    "VAT Registration No." TEXT NULL,
+                    "G/L Account No." TEXT NULL,
+                    "Amount (LCY)" REAL NULL
+                );
+                INSERT INTO "BC Customer" ("No.", "E-Mail", "VAT Registration No.", "G/L Account No.", "Amount (LCY)") VALUES
+                    ('1000', NULL, 'VAT-1', '10100', 12.5),
+                    ('2000', 'ok@bc.test', 'VAT-1', '10200', NULL);
+                """;
+            await cmd.ExecuteNonQueryAsync(ct);
+        }
+
+        var target = new ValidationTarget(
+            Guid.NewGuid(),
+            DatabaseDialect.Sqlite,
+            _connectionString,
+            "main",
+            "BC Customer",
+            "No.",
+            IsPrimaryKeyPii: false);
+
+        var scalarResult = await _scalarExecutor.ExecuteAsync(
+            target,
+            [
+                new NotNullOrEmptyRule("r_email", "E-Mail"),
+                new NotNullOrEmptyRule("r_amt", "Amount (LCY)"),
+                new NotNullOrEmptyRule("r_gl", "G/L Account No.")
+            ],
+            _fingerprinter,
+            ct);
+
+        scalarResult.TotalRows.ShouldBe(2);
+        scalarResult.Issues.Count.ShouldBe(2);
+
+        var relationalResult = await _relationalExecutor.ExecuteAsync(
+            target,
+            [new UniqueColumnRule("r_vat", "VAT Registration No.")],
+            _fingerprinter,
+            ct);
+
+        relationalResult.Issues.Count.ShouldBe(1);
+        relationalResult.Issues[0].FailedCount.ShouldBe(2);
+    }
+
+    [Fact]
+    public async Task SqliteTargetDialect_CancelsCpuBoundRecursiveSelectQuery_WithinOneSecond()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        await using var conn = await _sqliteDialect.OpenReadOnlyConnectionAsync(_connectionString, ct);
+        await using var cmd = conn.CreateCommand();
+        cmd.CommandText = """
+            WITH RECURSIVE cnt(x) AS (
+                SELECT 1
+                UNION ALL
+                SELECT x + 1 FROM cnt WHERE x < 1000000000
+            )
+            SELECT COUNT(*) FROM cnt;
+            """;
+
+        using var cts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        cts.CancelAfter(TimeSpan.FromMilliseconds(150));
+
+        var sw = Stopwatch.StartNew();
+        await Should.ThrowAsync<OperationCanceledException>(() => cmd.ExecuteScalarAsync(cts.Token));
+        sw.Stop();
+        sw.Elapsed.ShouldBeLessThan(TimeSpan.FromSeconds(1));
     }
 }

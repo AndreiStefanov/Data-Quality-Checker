@@ -227,6 +227,11 @@ public static class CliScanCommand
             throw new ArgumentException("Either --connection or --connection-env is required.");
         }
 
+        if (!string.IsNullOrWhiteSpace(connection) && !string.IsNullOrWhiteSpace(connectionEnv))
+        {
+            throw new ArgumentException("Specify either --connection or --connection-env, not both.");
+        }
+
         if (string.IsNullOrWhiteSpace(table))
         {
             throw new ArgumentException("--table is required.");

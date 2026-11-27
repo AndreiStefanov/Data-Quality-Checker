@@ -24,6 +24,8 @@ public abstract class AnsiSqlDialectBase : ISqlDialect
         return $"\"{validated}\"";
     }
 
+    public abstract void ValidateConnectionString(string connectionString);
+
     public abstract string FormatTableName(string? schemaName, string tableName);
 
     public abstract string BuildNotNullOrEmptyPredicate(string columnName);
@@ -78,12 +80,16 @@ public abstract class AnsiSqlDialectBase : ISqlDialect
         var quotedPk = QuoteIdentifier(primaryKeyColumn);
 
         return $"""
-            SELECT CAST({quotedPk} AS TEXT) AS "PkValue"
-            FROM {formattedTable}
-            WHERE {quotedPk} IS NOT NULL
-              AND {failurePredicateSql}
-            ORDER BY {quotedPk} ASC
-            LIMIT @Limit;
+            SELECT CAST(q.{quotedPk} AS TEXT) AS "PkValue"
+            FROM (
+                SELECT DISTINCT {quotedPk}
+                FROM {formattedTable}
+                WHERE {quotedPk} IS NOT NULL
+                  AND {failurePredicateSql}
+                ORDER BY {quotedPk} ASC
+                LIMIT @Limit
+            ) AS q
+            ORDER BY q.{quotedPk} ASC;
             """;
     }
 
@@ -105,9 +111,8 @@ public abstract class AnsiSqlDialectBase : ISqlDialect
         return $"""
             SELECT 1
             FROM {formattedTable}
-            WHERE {quotedPk} IS NOT NULL
-              AND {failurePredicateSql}
-              AND {nonSurrogatePredicate}
+            WHERE {failurePredicateSql}
+              AND ({quotedPk} IS NULL OR {nonSurrogatePredicate})
             LIMIT 1;
             """;
     }
@@ -147,19 +152,24 @@ public abstract class AnsiSqlDialectBase : ISqlDialect
         var quotedCol = QuoteIdentifier(columnName);
 
         return $"""
-            SELECT CAST(t.{quotedPk} AS TEXT) AS "PkValue"
-            FROM {formattedTable} AS t
-            INNER JOIN (
-                SELECT {quotedCol} AS dup_key
-                FROM {formattedTable}
-                WHERE {quotedCol} IS NOT NULL
-                GROUP BY {quotedCol}
-                HAVING COUNT(*) > 1
+            SELECT CAST(q.{quotedPk} AS TEXT) AS "PkValue"
+            FROM (
+                SELECT DISTINCT t.{quotedPk}
+                FROM {formattedTable} AS t
+                INNER JOIN (
+                    SELECT {quotedCol} AS dup_key
+                    FROM {formattedTable}
+                    WHERE {quotedCol} IS NOT NULL
+                    GROUP BY {quotedCol}
+                    HAVING COUNT(*) > 1
+                    ORDER BY {quotedCol} ASC
+                    LIMIT @Limit
+                ) AS d ON t.{quotedCol} = d.dup_key
+                WHERE t.{quotedPk} IS NOT NULL
+                ORDER BY t.{quotedPk} ASC
                 LIMIT @Limit
-            ) AS d ON t.{quotedCol} = d.dup_key
-            WHERE t.{quotedPk} IS NOT NULL
-            ORDER BY t.{quotedPk} ASC
-            LIMIT @Limit;
+            ) AS q
+            ORDER BY q.{quotedPk} ASC;
             """;
     }
 
@@ -185,8 +195,7 @@ public abstract class AnsiSqlDialectBase : ISqlDialect
                 GROUP BY {quotedCol}
                 HAVING COUNT(*) > 1
             ) AS d ON t.{quotedCol} = d.dup_key
-            WHERE t.{quotedPk} IS NOT NULL
-              AND {nonSurrogatePredicate}
+            WHERE (t.{quotedPk} IS NULL OR {nonSurrogatePredicate})
             LIMIT 1;
             """;
     }
@@ -221,7 +230,42 @@ public abstract class AnsiSqlDialectBase : ISqlDialect
         IReadOnlyList<string> samplePks,
         int limit,
         int commandTimeoutSeconds,
+        string? additionalFailurePredicateSql = null,
+        string? uniqueColumnName = null,
         CancellationToken cancellationToken = default);
+
+    protected static string BuildFilteredPreviewByPrimaryKeysSql(
+        string formattedTable,
+        string quotedPk,
+        string pkFilterExpression,
+        string? additionalFailurePredicateSql,
+        string? quotedUniqueColumn)
+    {
+        var whereBuilder = new StringBuilder(pkFilterExpression);
+        if (!string.IsNullOrWhiteSpace(additionalFailurePredicateSql))
+        {
+            whereBuilder.AppendLine();
+            whereBuilder.Append($"  AND {additionalFailurePredicateSql}");
+        }
+
+        if (!string.IsNullOrWhiteSpace(quotedUniqueColumn))
+        {
+            whereBuilder.AppendLine();
+            whereBuilder.Append($"  AND {quotedUniqueColumn} IN (SELECT {quotedUniqueColumn} FROM {formattedTable} WHERE {quotedUniqueColumn} IS NOT NULL GROUP BY {quotedUniqueColumn} HAVING COUNT(*) > 1)");
+        }
+
+        var orderBy = string.IsNullOrWhiteSpace(quotedUniqueColumn)
+            ? $"{quotedPk} ASC"
+            : $"{quotedUniqueColumn} ASC, {quotedPk} ASC";
+
+        return $"""
+            SELECT *
+            FROM {formattedTable}
+            WHERE {whereBuilder}
+            ORDER BY {orderBy}
+            LIMIT @Limit;
+            """;
+    }
 
     public string BuildPreviewByScalarPredicateSql(
         string? schemaName,
@@ -265,9 +309,10 @@ public abstract class AnsiSqlDialectBase : ISqlDialect
                 WHERE {quotedCol} IS NOT NULL
                 GROUP BY {quotedCol}
                 HAVING COUNT(*) > 1
+                ORDER BY {quotedCol} ASC
                 LIMIT @Limit
             ) AS d ON t.{quotedCol} = d.dup_key
-            ORDER BY t.{quotedPk} ASC
+            ORDER BY t.{quotedCol} ASC, t.{quotedPk} ASC
             LIMIT @Limit;
             """;
     }
