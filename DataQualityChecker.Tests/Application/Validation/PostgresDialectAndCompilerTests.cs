@@ -117,6 +117,39 @@ public sealed class PostgresDialectAndCompilerTests
         NormalizeLineEndings(sampleSql).ShouldBe(NormalizeLineEndings(expectedSampleSql));
     }
 
+    [Fact]
+    public void PostgresDialect_GeneratesScalarAndUniqueNonSurrogatePkProbeSql()
+    {
+        var predicate = _dialect.BuildNotNullOrEmptyPredicate("email");
+
+        var explicitScalarProbe = _dialect.BuildScalarNonSurrogatePkProbeSql("public", "Ledger Entry", "Entry ID", predicate);
+        explicitScalarProbe.ShouldContain("SELECT 1");
+        explicitScalarProbe.ShouldContain("FROM \"public\".\"Ledger Entry\"");
+        explicitScalarProbe.ShouldContain("WHERE \"Entry ID\" IS NOT NULL");
+        explicitScalarProbe.ShouldContain($"AND {predicate}");
+        explicitScalarProbe.ShouldContain("CAST(\"Entry ID\" AS TEXT) !~");
+        explicitScalarProbe.ShouldContain("922337203685477580[0-7]|-922337203685477580[0-8]");
+        explicitScalarProbe.ShouldContain("LIMIT 1;");
+
+        var ambiguousScalarProbe = _dialect.BuildScalarNonSurrogatePkProbeSql("public", "legacy_accounts", "account_key", predicate);
+        ambiguousScalarProbe.ShouldContain("CAST(\"account_key\" AS TEXT) !~ '^(0|-?[1-9][0-9]{0,7}|");
+        ambiguousScalarProbe.ShouldContain("LIMIT 1;");
+
+        var explicitUniqueProbe = _dialect.BuildUniqueNonSurrogatePkProbeSql("public", "Ledger Entry", "Entry ID", "Doc$No");
+        explicitUniqueProbe.ShouldContain("SELECT 1");
+        explicitUniqueProbe.ShouldContain("FROM \"public\".\"Ledger Entry\" AS t");
+        explicitUniqueProbe.ShouldContain("HAVING COUNT(*) > 1");
+        explicitUniqueProbe.ShouldContain("WHERE t.\"Entry ID\" IS NOT NULL");
+        explicitUniqueProbe.ShouldContain("CAST(t.\"Entry ID\" AS TEXT) !~");
+        explicitUniqueProbe.ShouldContain("922337203685477580[0-7]|-922337203685477580[0-8]");
+        // Subquery must NOT contain a LIMIT so non-surrogate PKs in later duplicate groups are detected.
+        explicitUniqueProbe.Split("AS d ON", StringSplitOptions.None)[0].ShouldNotContain("LIMIT");
+
+        var ambiguousUniqueProbe = _dialect.BuildUniqueNonSurrogatePkProbeSql("public", "legacy_accounts", "account_key", "code");
+        ambiguousUniqueProbe.ShouldContain("CAST(t.\"account_key\" AS TEXT) !~ '^(0|-?[1-9][0-9]{0,7}|");
+        ambiguousUniqueProbe.Split("AS d ON", StringSplitOptions.None)[0].ShouldNotContain("LIMIT");
+    }
+
     private static string NormalizeLineEndings(string sql)
         => sql.Replace("\r\n", "\n", StringComparison.Ordinal).Trim();
 }

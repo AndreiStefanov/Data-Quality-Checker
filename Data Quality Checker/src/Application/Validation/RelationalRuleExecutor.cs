@@ -1,5 +1,6 @@
 using System.Globalization;
 using Dapper;
+using DataQualityChecker.Domain.Enums;
 using DataQualityChecker.Domain.Security;
 using DataQualityChecker.Domain.SystemEntities;
 
@@ -75,13 +76,34 @@ public sealed class RelationalRuleExecutor(ISqlDialectFactory dialectFactory) : 
                         uniqueRule.ColumnName,
                         PiiKeyGuard.MaxSampleLocators);
 
-                    var samplePks = await connection.QueryAsync<string>(
+                    var samplePks = (await connection.QueryAsync<string>(
                         new CommandDefinition(
                             sampleSql,
                             new { Limit = PiiKeyGuard.MaxSampleLocators },
                             transaction: transaction,
                             commandTimeout: dialect.DefaultCommandTimeoutSeconds,
-                            cancellationToken: cancellationToken));
+                            cancellationToken: cancellationToken))).AsList();
+
+                    var hasUninspectedNonSurrogatePk = false;
+                    if (PiiKeyGuard.ResolveInitialStrategy(target.IsPrimaryKeyPii, target.PrimaryKeyColumn) == LocatorStrategy.SurrogatePkSample
+                        && samplePks.Count < failedCount
+                        && samplePks.All(pk => PiiKeyGuard.IsSafeSurrogatePkValue(pk, target.PrimaryKeyColumn)))
+                    {
+                        var probeSql = dialect.BuildUniqueNonSurrogatePkProbeSql(
+                            target.SchemaName,
+                            target.TableName,
+                            target.PrimaryKeyColumn,
+                            uniqueRule.ColumnName);
+
+                        var probeHit = await connection.QueryFirstOrDefaultAsync<int?>(
+                            new CommandDefinition(
+                                probeSql,
+                                transaction: transaction,
+                                commandTimeout: dialect.DefaultCommandTimeoutSeconds,
+                                cancellationToken: cancellationToken));
+
+                        hasUninspectedNonSurrogatePk = probeHit.HasValue;
+                    }
 
                     issues.Add(RuleIssueFactory.CreateIssue(
                         target,
@@ -89,7 +111,8 @@ public sealed class RelationalRuleExecutor(ISqlDialectFactory dialectFactory) : 
                         fingerprinter,
                         totalRows,
                         failedCount,
-                        samplePks));
+                        samplePks,
+                        hasUninspectedNonSurrogatePk: hasUninspectedNonSurrogatePk));
                     break;
                 }
 

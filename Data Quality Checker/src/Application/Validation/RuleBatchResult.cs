@@ -21,7 +21,8 @@ internal static class RuleIssueFactory
         long totalRows,
         long failedCount,
         IEnumerable<string> failingPrimaryKeys,
-        string? failurePredicateSql = null)
+        string? failurePredicateSql = null,
+        bool hasUninspectedNonSurrogatePk = false)
     {
         var effectiveSchema = string.IsNullOrWhiteSpace(target.SchemaName)
             ? (target.Dialect == DatabaseDialect.Sqlite ? "main" : "public")
@@ -34,7 +35,8 @@ internal static class RuleIssueFactory
             target.TableName,
             target.PrimaryKeyColumn,
             target.IsPrimaryKeyPii,
-            failingPrimaryKeys);
+            failingPrimaryKeys,
+            hasUninspectedNonSurrogatePk);
 
         var ruleMetadataJson = JsonSerializer.Serialize(
             new

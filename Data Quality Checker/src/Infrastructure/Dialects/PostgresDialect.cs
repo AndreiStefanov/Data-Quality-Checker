@@ -1,6 +1,7 @@
 using System.Data;
 using System.Data.Common;
 using DataQualityChecker.Domain.Enums;
+using DataQualityChecker.Domain.Security;
 using Npgsql;
 
 namespace DataQualityChecker.Infrastructure.Dialects;
@@ -24,6 +25,21 @@ public sealed class PostgresDialect : AnsiSqlDialectBase
     {
         var quotedColumn = QuoteIdentifier(columnName);
         return $"({quotedColumn} IS NULL OR BTRIM(CAST({quotedColumn} AS TEXT), E' \\t\\n\\r') = '')";
+    }
+
+    protected override string BuildNonSurrogatePrimaryKeyPredicate(
+        string qualifiedQuotedPkExpr,
+        string primaryKeyColumn)
+    {
+        var allowFullInt64 = PiiKeyGuard.IsExplicitSurrogateIdColumn(primaryKeyColumn);
+        const string uuidPattern =
+            "[0-9a-fA-F]{32}|[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}";
+
+        var intPattern = allowFullInt64
+            ? "0|-?([1-9][0-9]{0,17}|[1-8][0-9]{18}|9[0-1][0-9]{17}|92[0-1][0-9]{16}|922[0-2][0-9]{15}|9223[0-2][0-9]{14}|92233[0-6][0-9]{13}|922337[0-1][0-9]{12}|92233720[0-2][0-9]{10}|922337203[0-5][0-9]{9}|9223372036[0-7][0-9]{8}|92233720368[0-4][0-9]{7}|922337203685[0-3][0-9]{6}|9223372036854[0-6][0-9]{5}|92233720368547[0-6][0-9]{4}|922337203685477[0-4][0-9]{3}|9223372036854775[0-7][0-9]{2})|922337203685477580[0-7]|-922337203685477580[0-8]"
+            : "0|-?[1-9][0-9]{0,7}";
+
+        return $"(CAST({qualifiedQuotedPkExpr} AS TEXT) !~ '^({intPattern}|{uuidPattern})$')";
     }
 
     public override async Task<DbConnection> OpenReadOnlyConnectionAsync(

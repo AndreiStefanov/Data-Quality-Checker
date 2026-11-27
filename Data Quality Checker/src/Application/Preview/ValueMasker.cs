@@ -1,3 +1,4 @@
+using System.Globalization;
 using DataQualityChecker.Domain.Security;
 
 namespace DataQualityChecker.Application.Preview;
@@ -26,23 +27,43 @@ public static class ValueMasker
                 continue;
             }
 
-            if (normalized is string strValue)
+            var isPrimaryKeyColumn = string.Equals(column, primaryKeyColumn, StringComparison.OrdinalIgnoreCase);
+            if (isPrimaryKeyColumn)
             {
-                var isVisibleSurrogatePk = !isPrimaryKeyPii
-                    && string.Equals(column, primaryKeyColumn, StringComparison.OrdinalIgnoreCase)
-                    && !PiiKeyGuard.IsPiiColumnName(column)
-                    && PiiKeyGuard.IsSafeSurrogatePkValue(strValue);
+                var isSurrogateCandidate = !isPrimaryKeyPii && !PiiKeyGuard.IsPiiColumnName(column);
+                if (normalized is string pkStr)
+                {
+                    result[column] = isSurrogateCandidate && PiiKeyGuard.IsSafeSurrogatePkValue(pkStr, primaryKeyColumn)
+                        ? pkStr
+                        : MaskString(pkStr);
+                    continue;
+                }
 
-                result[column] = isVisibleSurrogatePk ? strValue : MaskString(strValue);
+                if (!isSurrogateCandidate)
+                {
+                    result[column] = "***";
+                    continue;
+                }
+
+                result[column] = normalized switch
+                {
+                    sbyte or byte or short or ushort or int or uint or long or ulong =>
+                        PiiKeyGuard.IsSafeSurrogatePkValue(
+                            Convert.ToString(normalized, CultureInfo.InvariantCulture),
+                            primaryKeyColumn)
+                            ? normalized
+                            : "***",
+                    Guid guidValue =>
+                        PiiKeyGuard.IsSafeSurrogatePkValue(guidValue.ToString("D"), primaryKeyColumn)
+                            ? guidValue
+                            : "***",
+                    _ => "***"
+                };
                 continue;
             }
 
-            var isNumericOrUuidSurrogatePk = !isPrimaryKeyPii
-                && string.Equals(column, primaryKeyColumn, StringComparison.OrdinalIgnoreCase)
-                && !PiiKeyGuard.IsPiiColumnName(column);
-
-            result[column] = isNumericOrUuidSurrogatePk
-                ? normalized
+            result[column] = normalized is string strValue
+                ? MaskString(strValue)
                 : MaskNonString(normalized);
         }
 
@@ -79,7 +100,6 @@ public static class ValueMasker
     private static object MaskNonString(object value) => value switch
     {
         bool => value,
-        sbyte or byte or short or ushort or int or uint or long or ulong => value,
         _ => "***"
     };
 }

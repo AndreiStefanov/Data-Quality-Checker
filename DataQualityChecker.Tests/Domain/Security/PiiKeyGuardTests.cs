@@ -28,14 +28,42 @@ public sealed class PiiKeyGuardTests
     [InlineData("CNP", true)]
     [InlineData("phone_number", true)]
     [InlineData("IBAN", true)]
+    [InlineData("person_code", true)]
+    [InlineData("fiscal_code", true)]
+    [InlineData("personal_id", true)]
+    [InlineData("pesel", true)]
+    [InlineData("nino", true)]
+    [InlineData("aadhaar", true)]
+    [InlineData("cpf", true)]
     [InlineData("id", false)]
     [InlineData("customer_id", false)]
     [InlineData("OrderLineNo", false)]
     [InlineData("detail_id", false)]
     [InlineData("position_id", false)]
+    [InlineData("order_id", false)]
+    [InlineData("account_key", false)]
     public void IsPiiColumnName_DetectsPiiWithoutFalsePositivesOnSurrogateNames(string columnName, bool expectedIsPii)
     {
         PiiKeyGuard.IsPiiColumnName(columnName).ShouldBe(expectedIsPii);
+    }
+
+    [Theory]
+    [InlineData("id", true)]
+    [InlineData("customer_id", true)]
+    [InlineData("order_id", true)]
+    [InlineData("Entry ID", true)]
+    [InlineData("rowid", true)]
+    [InlineData("row_identity", true)]
+    [InlineData("account_key", false)]
+    [InlineData("member_code", false)]
+    [InlineData("OrderLineNo", false)]
+    [InlineData("tax_id", false)]
+    [InlineData("fiscal_id", false)]
+    [InlineData("", false)]
+    [InlineData(null, false)]
+    public void IsExplicitSurrogateIdColumn_AllowsOnlyNonPiiExplicitIdColumns(string? columnName, bool expected)
+    {
+        PiiKeyGuard.IsExplicitSurrogateIdColumn(columnName).ShouldBe(expected);
     }
 
     [Theory]
@@ -55,6 +83,30 @@ public sealed class PiiKeyGuardTests
     public void IsSafeSurrogatePkValue_AllowsOnlyCanonicalIntegersAndUuids(string? rawValue, bool expectedSafe)
     {
         PiiKeyGuard.IsSafeSurrogatePkValue(rawValue).ShouldBe(expectedSafe);
+    }
+
+    [Theory]
+    [InlineData("12345678", "account_key", true)]
+    [InlineData("-99999999", "member_code", true)]
+    [InlineData("550e8400-e29b-41d4-a716-446655440000", "account_key", true)]
+    [InlineData("123456789", "account_key", false)]
+    [InlineData("-123456789", "account_key", false)]
+    [InlineData("234567890123", "member_code", false)]
+    [InlineData("1850101123456", "account_key", false)]
+    [InlineData("4532015112830366", "account_key", false)]
+    [InlineData("1234567890123456789", "id", true)]
+    [InlineData("9223372036854775807", "order_id", true)]
+    [InlineData("-9223372036854775808", "Entry ID", true)]
+    [InlineData("42", "pesel", false)]
+    [InlineData("42", "fiscal_code", false)]
+    [InlineData("42", "tax_id", false)]
+    [InlineData("alice@acme.com", "id", false)]
+    public void IsSafeSurrogatePkValue_TwoArg_RestrictsLongNumericNaturalKeysToExplicitIdColumns(
+        string? rawValue,
+        string? pkColumn,
+        bool expectedSafe)
+    {
+        PiiKeyGuard.IsSafeSurrogatePkValue(rawValue, pkColumn).ShouldBe(expectedSafe);
     }
 
     [Fact]
@@ -133,5 +185,26 @@ public sealed class PiiKeyGuardTests
         batch.WasDowngradedAtRuntime.ShouldBeFalse();
         batch.Locators.Count.ShouldBe(PiiKeyGuard.MaxSampleLocators);
         batch.Locators.Select(l => l.SurrogatePkValue).ShouldBe(Enumerable.Range(1, 100).Select(i => i.ToString()));
+    }
+
+    [Fact]
+    public void BuildBoundedLocators_UninspectedNonSurrogatePkFlag_DowngradesAndScrubsBufferedSurrogates()
+    {
+        var pks = Enumerable.Range(1, 100).Select(i => i.ToString());
+
+        var batch = PiiKeyGuard.BuildBoundedLocators(
+            _fingerprinter,
+            DatabaseDialect.PostgreSql,
+            "public",
+            "legacy_accounts",
+            "account_key",
+            isPrimaryKeyPii: false,
+            pks,
+            hasUninspectedNonSurrogatePk: true);
+
+        batch.EffectiveStrategy.ShouldBe(LocatorStrategy.EphemeralPredicateOnly);
+        batch.WasDowngradedAtRuntime.ShouldBeTrue();
+        batch.Locators.Count.ShouldBe(PiiKeyGuard.MaxSampleLocators);
+        batch.Locators.ShouldAllBe(l => l.SurrogatePkValue == null && l.RowFingerprintHmac.Length == 64);
     }
 }

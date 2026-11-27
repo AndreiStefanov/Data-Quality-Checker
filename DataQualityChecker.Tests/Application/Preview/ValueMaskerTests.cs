@@ -57,4 +57,122 @@ public sealed class ValueMaskerTests
         unmasked["id"].ShouldBe(42L);
         unmasked["email"].ShouldBe("alice@acme.com");
     }
+
+    public static IEnumerable<object[]> IntegralPrimaryKeyValues()
+    {
+        yield return new object[] { (byte)42 };
+        yield return new object[] { (short)42 };
+        yield return new object[] { 42 };
+        yield return new object[] { 42L };
+        yield return new object[] { 42UL };
+    }
+
+    [Theory]
+    [MemberData(nameof(IntegralPrimaryKeyValues))]
+    public void MaskRow_IntegerPkWithIsPrimaryKeyPiiTrue_MasksAllIntegralTypes(object pkValue)
+    {
+        var idRow = new Dictionary<string, object> { ["id"] = pkValue };
+        var idMasked = ValueMasker.MaskRow(idRow, primaryKeyColumn: "id", isPrimaryKeyPii: true, unmask: false);
+        idMasked["id"].ShouldBe("***");
+
+        var ssnRow = new Dictionary<string, object> { ["ssn"] = pkValue };
+        var ssnMasked = ValueMasker.MaskRow(ssnRow, primaryKeyColumn: "ssn", isPrimaryKeyPii: true, unmask: false);
+        ssnMasked["ssn"].ShouldBe("***");
+    }
+
+    [Theory]
+    [InlineData("ssn", 123456789L)]
+    [InlineData("cnp", 1850101123456L)]
+    [InlineData("tax_id", 987654321)]
+    public void MaskRow_IntegerPkWithPiiColumnName_MasksEvenWhenFlagFalse(string pkColumn, object pkValue)
+    {
+        var raw = new Dictionary<string, object> { [pkColumn] = pkValue };
+        var masked = ValueMasker.MaskRow(raw, primaryKeyColumn: pkColumn, isPrimaryKeyPii: false, unmask: false);
+
+        masked[pkColumn].ShouldBe("***");
+    }
+
+    [Fact]
+    public void MaskRow_NonPkIntegerColumns_MaskWhenMaskedAndPreserveWhenUnmasked()
+    {
+        var raw = new Dictionary<string, object>
+        {
+            ["id"] = 42L,
+            ["cnp"] = 1850101123456L,
+            ["tier"] = 2,
+            ["salary_cents"] = 500000,
+            ["is_active"] = true
+        };
+
+        var masked = ValueMasker.MaskRow(raw, primaryKeyColumn: "id", isPrimaryKeyPii: false, unmask: false);
+        masked["id"].ShouldBe(42L);
+        masked["cnp"].ShouldBe("***");
+        masked["tier"].ShouldBe("***");
+        masked["salary_cents"].ShouldBe("***");
+        masked["is_active"].ShouldBe(true);
+
+        var unmasked = ValueMasker.MaskRow(raw, primaryKeyColumn: "id", isPrimaryKeyPii: false, unmask: true);
+        unmasked["id"].ShouldBe(42L);
+        unmasked["cnp"].ShouldBe(1850101123456L);
+        unmasked["tier"].ShouldBe(2);
+        unmasked["salary_cents"].ShouldBe(500000);
+        unmasked["is_active"].ShouldBe(true);
+    }
+
+    [Fact]
+    public void MaskRow_AmbiguousPkColumnWithNaturalKeyInteger_MasksToTripleAsterisk()
+    {
+        var raw = new Dictionary<string, object>
+        {
+            ["account_key"] = 1850101123456L
+        };
+
+        var masked = ValueMasker.MaskRow(raw, primaryKeyColumn: "account_key", isPrimaryKeyPii: false, unmask: false);
+        masked["account_key"].ShouldBe("***");
+    }
+
+    [Fact]
+    public void MaskRow_ValidSurrogateIntegerAndGuidPrimaryKeys_RemainVisibleWhenMasked()
+    {
+        var intRaw = new Dictionary<string, object> { ["id"] = 42L };
+        var intMasked = ValueMasker.MaskRow(intRaw, primaryKeyColumn: "id", isPrimaryKeyPii: false, unmask: false);
+        intMasked["id"].ShouldBe(42L);
+
+        var guid = Guid.Parse("550e8400-e29b-41d4-a716-446655440000");
+        var guidRaw = new Dictionary<string, object> { ["id"] = guid };
+        var guidMasked = ValueMasker.MaskRow(guidRaw, primaryKeyColumn: "id", isPrimaryKeyPii: false, unmask: false);
+        guidMasked["id"].ShouldBe(guid);
+    }
+
+    [Fact]
+    public void MaskRow_NonSurrogateTypesOnPkColumn_MaskToTripleAsterisk()
+    {
+        var boolPk = ValueMasker.MaskRow(
+            new Dictionary<string, object> { ["id"] = true },
+            primaryKeyColumn: "id",
+            isPrimaryKeyPii: false,
+            unmask: false);
+        boolPk["id"].ShouldBe("***");
+
+        var decimalPk = ValueMasker.MaskRow(
+            new Dictionary<string, object> { ["id"] = 42.5m },
+            primaryKeyColumn: "id",
+            isPrimaryKeyPii: false,
+            unmask: false);
+        decimalPk["id"].ShouldBe("***");
+
+        var doublePk = ValueMasker.MaskRow(
+            new Dictionary<string, object> { ["id"] = 42.5d },
+            primaryKeyColumn: "id",
+            isPrimaryKeyPii: false,
+            unmask: false);
+        doublePk["id"].ShouldBe("***");
+
+        var datePk = ValueMasker.MaskRow(
+            new Dictionary<string, object> { ["id"] = new DateTime(2026, 1, 1, 0, 0, 0, DateTimeKind.Utc) },
+            primaryKeyColumn: "id",
+            isPrimaryKeyPii: false,
+            unmask: false);
+        datePk["id"].ShouldBe("***");
+    }
 }

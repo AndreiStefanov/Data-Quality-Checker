@@ -31,6 +31,12 @@ public interface ISqlDialect
         string failurePredicateSql,
         int limit);
 
+    string BuildScalarNonSurrogatePkProbeSql(
+        string? schemaName,
+        string tableName,
+        string primaryKeyColumn,
+        string failurePredicateSql);
+
     string BuildUniqueCountSql(string? schemaName, string tableName, string columnName);
 
     string BuildUniqueSamplePrimaryKeysSql(
@@ -39,6 +45,12 @@ public interface ISqlDialect
         string primaryKeyColumn,
         string columnName,
         int limit);
+
+    string BuildUniqueNonSurrogatePkProbeSql(
+        string? schemaName,
+        string tableName,
+        string primaryKeyColumn,
+        string columnName);
 
     string BuildPreviewByPrimaryKeysSql(
         string? schemaName,

@@ -19,7 +19,10 @@ public static class PiiKeyGuard
         "email", "emails", "mail", "ssn", "tin", "cif", "cui", "cnp", "nif",
         "vat", "iban", "bic", "swift", "phone", "mobile", "telephone", "tel",
         "passport", "license", "licence", "username", "sin", "nin", "pan",
-        "dob", "birthdate"
+        "dob", "birthdate",
+        "pesel", "nino", "aadhaar", "aadhar", "cpf", "cnpj", "curp", "insee",
+        "dni", "nie", "bsn", "ppsn", "oib", "egn", "jmbg", "itin", "ein",
+        "utr", "tfn", "abn"
     };
 
     private static readonly HashSet<(string First, string Second)> PiiCompoundTokens =
@@ -34,7 +37,11 @@ public static class PiiKeyGuard
         ("vat", "no"),
         ("vat", "registration"),
         ("national", "id"),
+        ("national", "no"),
+        ("national", "number"),
+        ("national", "code"),
         ("social", "security"),
+        ("social", "insurance"),
         ("user", "name"),
         ("account", "no"),
         ("account", "number"),
@@ -43,7 +50,27 @@ public static class PiiKeyGuard
         ("credit", "card"),
         ("bank", "account"),
         ("driver", "license"),
-        ("drivers", "license")
+        ("drivers", "license"),
+        ("driver", "licence"),
+        ("drivers", "licence"),
+        ("fiscal", "code"),
+        ("fiscal", "id"),
+        ("fiscal", "no"),
+        ("fiscal", "number"),
+        ("personal", "id"),
+        ("personal", "code"),
+        ("personal", "no"),
+        ("personal", "number"),
+        ("person", "code"),
+        ("person", "no"),
+        ("person", "number"),
+        ("citizen", "id"),
+        ("citizen", "no"),
+        ("citizen", "number"),
+        ("taxpayer", "id"),
+        ("identity", "no"),
+        ("identity", "number"),
+        ("identity", "card")
     ];
 
     /// <summary>
@@ -88,6 +115,27 @@ public static class PiiKeyGuard
     }
 
     /// <summary>
+    /// Returns true iff the column name is non-PII and ends with an explicit surrogate ID token
+    /// ("id", "rowid", or "identity").
+    /// </summary>
+    public static bool IsExplicitSurrogateIdColumn(string? columnName)
+    {
+        if (IsPiiColumnName(columnName))
+        {
+            return false;
+        }
+
+        var tokens = TokenizeIdentifier(columnName!);
+        if (tokens.Count == 0)
+        {
+            return false;
+        }
+
+        var lastToken = tokens[^1];
+        return lastToken is "id" or "rowid" or "identity";
+    }
+
+    /// <summary>
     /// Accepts only canonical surrogate integers (no leading zeros like "0722123456")
     /// or canonical GUID/UUID values ("D" or "N" format).
     /// </summary>
@@ -114,8 +162,38 @@ public static class PiiKeyGuard
     }
 
     /// <summary>
+    /// Context-aware surrogate PK validation: rejects PII column names outright,
+    /// restricts 9+ digit integers (SSNs, phones, PESEL, Aadhaar, CNP, PAN) to explicit
+    /// surrogate ID columns ("id", "rowid", "identity"), and allows canonical UUIDs on non-PII columns.
+    /// </summary>
+    public static bool IsSafeSurrogatePkValue(string? rawPrimaryKeyValue, string? primaryKeyColumn)
+    {
+        if (IsPiiColumnName(primaryKeyColumn) || !IsSafeSurrogatePkValue(rawPrimaryKeyValue))
+        {
+            return false;
+        }
+
+        if (IsCanonicalInt64(rawPrimaryKeyValue!))
+        {
+            var digitCount = rawPrimaryKeyValue![0] == '-'
+                ? rawPrimaryKeyValue.Length - 1
+                : rawPrimaryKeyValue.Length;
+
+            if (digitCount >= 9)
+            {
+                return IsExplicitSurrogateIdColumn(primaryKeyColumn);
+            }
+
+            return true;
+        }
+
+        return true;
+    }
+
+    /// <summary>
     /// Builds a bounded (max N = 100), deduplicated set of zero-PII <see cref="IssueLocator"/> records.
-    /// If any observed PK value fails <see cref="IsSafeSurrogatePkValue"/>, the entire batch downgrades
+    /// If any observed PK value fails <see cref="IsSafeSurrogatePkValue(string?, string?)"/>, or if
+    /// <paramref name="hasUninspectedNonSurrogatePk"/> is true, the entire batch downgrades
     /// to <see cref="LocatorStrategy.EphemeralPredicateOnly"/> and scrubs all plaintext PKs.
     /// </summary>
     public static GuardedLocatorBatch BuildBoundedLocators(
@@ -125,7 +203,8 @@ public static class PiiKeyGuard
         string tableName,
         string primaryKeyColumn,
         bool isPrimaryKeyPii,
-        IEnumerable<string> rawFailingPrimaryKeys)
+        IEnumerable<string> rawFailingPrimaryKeys,
+        bool hasUninspectedNonSurrogatePk = false)
     {
         ArgumentNullException.ThrowIfNull(fingerprinter);
         ArgumentNullException.ThrowIfNull(rawFailingPrimaryKeys);
@@ -144,7 +223,7 @@ public static class PiiKeyGuard
 
             // Always inspect the incoming value shape before capping so late non-surrogate values
             // still trigger a full downgrade and scrub any previously buffered surrogate PKs.
-            if (strategy == LocatorStrategy.SurrogatePkSample && !IsSafeSurrogatePkValue(rawPk))
+            if (strategy == LocatorStrategy.SurrogatePkSample && !IsSafeSurrogatePkValue(rawPk, primaryKeyColumn))
             {
                 strategy = LocatorStrategy.EphemeralPredicateOnly;
                 wasDowngradedAtRuntime = true;
@@ -176,6 +255,16 @@ public static class PiiKeyGuard
                 RowFingerprintHmac = fingerprint,
                 SurrogatePkValue = strategy == LocatorStrategy.SurrogatePkSample ? rawPk : null
             });
+        }
+
+        if (strategy == LocatorStrategy.SurrogatePkSample && hasUninspectedNonSurrogatePk)
+        {
+            strategy = LocatorStrategy.EphemeralPredicateOnly;
+            wasDowngradedAtRuntime = true;
+            foreach (var existing in locators)
+            {
+                existing.SurrogatePkValue = null;
+            }
         }
 
         return new GuardedLocatorBatch(strategy, locators, wasDowngradedAtRuntime);

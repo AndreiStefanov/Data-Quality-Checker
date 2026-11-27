@@ -261,4 +261,203 @@ public sealed class SqliteTargetExecutionIntegrationTests : IAsyncLifetime
         var ex = await Should.ThrowAsync<SqliteException>(() => cmd.ExecuteNonQueryAsync(ct));
         ex.SqliteErrorCode.ShouldBe(8); // SQLITE_READONLY
     }
+
+    [Fact]
+    public async Task LegacyAccounts_WithEmailKeysPastLimit100_DowngradesAndScrubsAcrossBothExecutors()
+    {
+        var ct = TestContext.Current.CancellationToken;
+
+        await using (var conn = new SqliteConnection(_connectionString))
+        {
+            await conn.OpenAsync(ct);
+            await using var cmd = conn.CreateCommand();
+            cmd.CommandText = """
+                CREATE TABLE legacy_accounts_email_tail (
+                    account_key TEXT PRIMARY KEY,
+                    email TEXT NULL,
+                    code TEXT NULL
+                );
+                """;
+            await cmd.ExecuteNonQueryAsync(ct);
+
+            await using var tx = (SqliteTransaction)await conn.BeginTransactionAsync(ct);
+            await using var insert = conn.CreateCommand();
+            insert.Transaction = tx;
+            insert.CommandText = """INSERT INTO legacy_accounts_email_tail (account_key, email, code) VALUES (@pk, NULL, @code);""";
+            var pkParam = insert.Parameters.Add("@pk", SqliteType.Text);
+            var codeParam = insert.Parameters.Add("@code", SqliteType.Text);
+
+            // First 100 rows (lexicographically) are small integers "1".."100".
+            for (var i = 1; i <= 100; i++)
+            {
+                pkParam.Value = i.ToString();
+                codeParam.Value = "DUP-SURROGATE";
+                await insert.ExecuteNonQueryAsync(ct);
+            }
+
+            // Remaining 150 rows sit past the LIMIT 100 sample cap with email natural keys.
+            for (var i = 1; i <= 150; i++)
+            {
+                pkParam.Value = $"alice{i:000}@acme.com";
+                codeParam.Value = "DUP-EMAIL";
+                await insert.ExecuteNonQueryAsync(ct);
+            }
+
+            await tx.CommitAsync(ct);
+        }
+
+        var target = new ValidationTarget(
+            Guid.NewGuid(),
+            DatabaseDialect.Sqlite,
+            _connectionString,
+            "main",
+            "legacy_accounts_email_tail",
+            "account_key",
+            IsPrimaryKeyPii: false);
+
+        var scalarResult = await _scalarExecutor.ExecuteAsync(
+            target,
+            [new NotNullOrEmptyRule("r_email_null", "email")],
+            _fingerprinter,
+            ct);
+
+        scalarResult.TotalRows.ShouldBe(250);
+        scalarResult.Issues.Count.ShouldBe(1);
+        scalarResult.Issues[0].FailedCount.ShouldBe(250);
+        scalarResult.Issues[0].LocatorStrategy.ShouldBe(LocatorStrategy.EphemeralPredicateOnly);
+        scalarResult.Issues[0].Locators.Count.ShouldBe(PiiKeyGuard.MaxSampleLocators);
+        scalarResult.Issues[0].Locators.ShouldAllBe(l => l.SurrogatePkValue == null && l.RowFingerprintHmac.Length == 64);
+
+        var relationalResult = await _relationalExecutor.ExecuteAsync(
+            target,
+            [new UniqueColumnRule("r_code_unique", "code")],
+            _fingerprinter,
+            ct);
+
+        relationalResult.TotalRows.ShouldBe(250);
+        relationalResult.Issues.Count.ShouldBe(1);
+        relationalResult.Issues[0].FailedCount.ShouldBe(250);
+        relationalResult.Issues[0].LocatorStrategy.ShouldBe(LocatorStrategy.EphemeralPredicateOnly);
+        relationalResult.Issues[0].Locators.Count.ShouldBe(PiiKeyGuard.MaxSampleLocators);
+        relationalResult.Issues[0].Locators.ShouldAllBe(l => l.SurrogatePkValue == null && l.RowFingerprintHmac.Length == 64);
+    }
+
+    [Fact]
+    public async Task LegacyAccounts_With9To16DigitNaturalKeysPastLimit100_DowngradesAndScrubsAcrossBothExecutors()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        string[] naturalKeyPiiValues =
+        [
+            "123456789",        // 9-digit SSN
+            "234567890123",     // 12-digit Aadhaar
+            "1850101123456",    // 13-digit CNP
+            "4532015112830366"  // 16-digit PAN
+        ];
+
+        await using (var conn = new SqliteConnection(_connectionString))
+        {
+            await conn.OpenAsync(ct);
+            await using var cmd = conn.CreateCommand();
+            cmd.CommandText = """
+                CREATE TABLE legacy_accounts_numeric_pii (
+                    account_key INTEGER PRIMARY KEY,
+                    email TEXT NULL,
+                    code TEXT NULL
+                );
+                CREATE TABLE orders_snowflake (
+                    order_id INTEGER PRIMARY KEY,
+                    email TEXT NULL
+                );
+                """;
+            await cmd.ExecuteNonQueryAsync(ct);
+
+            await using var tx = (SqliteTransaction)await conn.BeginTransactionAsync(ct);
+            await using var insert = conn.CreateCommand();
+            insert.Transaction = tx;
+            insert.CommandText = """INSERT INTO legacy_accounts_numeric_pii (account_key, email, code) VALUES (@pk, NULL, @code);""";
+            var pkParam = insert.Parameters.Add("@pk", SqliteType.Integer);
+            var codeParam = insert.Parameters.Add("@code", SqliteType.Text);
+
+            for (var i = 1; i <= 100; i++)
+            {
+                pkParam.Value = i;
+                codeParam.Value = "DUP-1";
+                await insert.ExecuteNonQueryAsync(ct);
+            }
+
+            foreach (var piiKey in naturalKeyPiiValues)
+            {
+                pkParam.Value = long.Parse(piiKey);
+                codeParam.Value = "DUP-2";
+                await insert.ExecuteNonQueryAsync(ct);
+            }
+
+            await using var insertSnowflake = conn.CreateCommand();
+            insertSnowflake.Transaction = tx;
+            insertSnowflake.CommandText = """INSERT INTO orders_snowflake (order_id, email) VALUES (@pk, NULL);""";
+            var sfPkParam = insertSnowflake.Parameters.Add("@pk", SqliteType.Integer);
+            for (var i = 1; i <= 105; i++)
+            {
+                sfPkParam.Value = 1234567890123456000L + i;
+                await insertSnowflake.ExecuteNonQueryAsync(ct);
+            }
+
+            await tx.CommitAsync(ct);
+        }
+
+        var legacyTarget = new ValidationTarget(
+            Guid.NewGuid(),
+            DatabaseDialect.Sqlite,
+            _connectionString,
+            "main",
+            "legacy_accounts_numeric_pii",
+            "account_key",
+            IsPrimaryKeyPii: false);
+
+        var scalarResult = await _scalarExecutor.ExecuteAsync(
+            legacyTarget,
+            [new NotNullOrEmptyRule("r_email_null", "email")],
+            _fingerprinter,
+            ct);
+
+        scalarResult.TotalRows.ShouldBe(104);
+        scalarResult.Issues.Count.ShouldBe(1);
+        scalarResult.Issues[0].LocatorStrategy.ShouldBe(LocatorStrategy.EphemeralPredicateOnly);
+        scalarResult.Issues[0].Locators.Count.ShouldBe(PiiKeyGuard.MaxSampleLocators);
+        scalarResult.Issues[0].Locators.ShouldAllBe(l => l.SurrogatePkValue == null && l.RowFingerprintHmac.Length == 64);
+
+        var relationalResult = await _relationalExecutor.ExecuteAsync(
+            legacyTarget,
+            [new UniqueColumnRule("r_code_unique", "code")],
+            _fingerprinter,
+            ct);
+
+        relationalResult.TotalRows.ShouldBe(104);
+        relationalResult.Issues.Count.ShouldBe(1);
+        relationalResult.Issues[0].LocatorStrategy.ShouldBe(LocatorStrategy.EphemeralPredicateOnly);
+        relationalResult.Issues[0].Locators.Count.ShouldBe(PiiKeyGuard.MaxSampleLocators);
+        relationalResult.Issues[0].Locators.ShouldAllBe(l => l.SurrogatePkValue == null && l.RowFingerprintHmac.Length == 64);
+
+        // Explicit surrogate ID column ("order_id") keeps 19-digit Snowflake IDs intact.
+        var snowflakeTarget = new ValidationTarget(
+            Guid.NewGuid(),
+            DatabaseDialect.Sqlite,
+            _connectionString,
+            "main",
+            "orders_snowflake",
+            "order_id",
+            IsPrimaryKeyPii: false);
+
+        var snowflakeResult = await _scalarExecutor.ExecuteAsync(
+            snowflakeTarget,
+            [new NotNullOrEmptyRule("r_sf_email_null", "email")],
+            _fingerprinter,
+            ct);
+
+        snowflakeResult.TotalRows.ShouldBe(105);
+        snowflakeResult.Issues.Count.ShouldBe(1);
+        snowflakeResult.Issues[0].LocatorStrategy.ShouldBe(LocatorStrategy.SurrogatePkSample);
+        snowflakeResult.Issues[0].Locators.Count.ShouldBe(PiiKeyGuard.MaxSampleLocators);
+        snowflakeResult.Issues[0].Locators.ShouldAllBe(l => l.SurrogatePkValue != null);
+    }
 }

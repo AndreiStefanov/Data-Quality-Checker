@@ -87,6 +87,31 @@ public abstract class AnsiSqlDialectBase : ISqlDialect
             """;
     }
 
+    public string BuildScalarNonSurrogatePkProbeSql(
+        string? schemaName,
+        string tableName,
+        string primaryKeyColumn,
+        string failurePredicateSql)
+    {
+        if (string.IsNullOrWhiteSpace(failurePredicateSql))
+        {
+            throw new ArgumentException("Failure predicate SQL cannot be empty.", nameof(failurePredicateSql));
+        }
+
+        var formattedTable = FormatTableName(schemaName, tableName);
+        var quotedPk = QuoteIdentifier(primaryKeyColumn);
+        var nonSurrogatePredicate = BuildNonSurrogatePrimaryKeyPredicate(quotedPk, primaryKeyColumn);
+
+        return $"""
+            SELECT 1
+            FROM {formattedTable}
+            WHERE {quotedPk} IS NOT NULL
+              AND {failurePredicateSql}
+              AND {nonSurrogatePredicate}
+            LIMIT 1;
+            """;
+    }
+
     public string BuildUniqueCountSql(string? schemaName, string tableName, string columnName)
     {
         var formattedTable = FormatTableName(schemaName, tableName);
@@ -137,6 +162,38 @@ public abstract class AnsiSqlDialectBase : ISqlDialect
             LIMIT @Limit;
             """;
     }
+
+    public string BuildUniqueNonSurrogatePkProbeSql(
+        string? schemaName,
+        string tableName,
+        string primaryKeyColumn,
+        string columnName)
+    {
+        var formattedTable = FormatTableName(schemaName, tableName);
+        var quotedPk = QuoteIdentifier(primaryKeyColumn);
+        var quotedCol = QuoteIdentifier(columnName);
+        var nonSurrogatePredicate = BuildNonSurrogatePrimaryKeyPredicate($"t.{quotedPk}", primaryKeyColumn);
+
+        // No LIMIT inside the duplicate-groups subquery so non-surrogate PKs in later duplicate groups are still detected.
+        return $"""
+            SELECT 1
+            FROM {formattedTable} AS t
+            INNER JOIN (
+                SELECT {quotedCol} AS dup_key
+                FROM {formattedTable}
+                WHERE {quotedCol} IS NOT NULL
+                GROUP BY {quotedCol}
+                HAVING COUNT(*) > 1
+            ) AS d ON t.{quotedCol} = d.dup_key
+            WHERE t.{quotedPk} IS NOT NULL
+              AND {nonSurrogatePredicate}
+            LIMIT 1;
+            """;
+    }
+
+    protected abstract string BuildNonSurrogatePrimaryKeyPredicate(
+        string qualifiedQuotedPkExpr,
+        string primaryKeyColumn);
 
     public string BuildPreviewByPrimaryKeysSql(
         string? schemaName,

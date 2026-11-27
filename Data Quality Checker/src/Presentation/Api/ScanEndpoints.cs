@@ -1,7 +1,9 @@
+using System.Data.Common;
 using DataQualityChecker.Application.Orchestration;
 using DataQualityChecker.Application.Preview;
 using DataQualityChecker.Application.Security;
 using DataQualityChecker.Domain.Enums;
+using DataQualityChecker.Infrastructure.Logging;
 
 namespace DataQualityChecker.Presentation.Api;
 
@@ -21,6 +23,9 @@ public static class ScanEndpoints
             ScanOrchestrator orchestrator,
             CancellationToken ct) =>
         {
+            httpContext.Response.Headers.CacheControl = "no-store, no-cache, max-age=0";
+            httpContext.Response.Headers.Pragma = "no-cache";
+
             try
             {
                 var headerConnection = httpContext.Request.Headers[ConnectionStringResolver.TargetConnectionHeaderName]
@@ -50,7 +55,7 @@ public static class ScanEndpoints
             {
                 return Results.Problem(
                     title: "Invalid scan request",
-                    detail: ex.Message,
+                    detail: BuildSafeErrorDetail(ex),
                     statusCode: StatusCodes.Status400BadRequest);
             }
         })
@@ -102,21 +107,21 @@ public static class ScanEndpoints
             {
                 return Results.Problem(
                     title: "Live preview disabled",
-                    detail: ex.Message,
+                    detail: SensitiveValueScrubber.Scrub(ex.Message),
                     statusCode: StatusCodes.Status403Forbidden);
             }
             catch (IssueNotFoundException ex)
             {
                 return Results.Problem(
                     title: "Issue not found",
-                    detail: ex.Message,
+                    detail: SensitiveValueScrubber.Scrub(ex.Message),
                     statusCode: StatusCodes.Status404NotFound);
             }
             catch (Exception ex) when (ex is ArgumentException or MissingTargetConnectionException or InvalidOperationException or NotSupportedException)
             {
                 return Results.Problem(
                     title: "Invalid preview request",
-                    detail: ex.Message,
+                    detail: BuildSafeErrorDetail(ex),
                     statusCode: StatusCodes.Status400BadRequest);
             }
         })
@@ -127,6 +132,43 @@ public static class ScanEndpoints
         .ProducesProblem(StatusCodes.Status404NotFound);
 
         return endpoints;
+    }
+
+    private static string BuildSafeErrorDetail(Exception ex)
+    {
+        if (ex is ArgumentException && IsConnectionStringParsingException(ex))
+        {
+            return "The target database connection string is malformed or contains an unsupported option.";
+        }
+
+        return SensitiveValueScrubber.Scrub(ex.Message);
+    }
+
+    private static bool IsConnectionStringParsingException(Exception ex)
+    {
+        var declaringType = ex.TargetSite?.DeclaringType;
+        if (declaringType is not null)
+        {
+            if (typeof(DbConnectionStringBuilder).IsAssignableFrom(declaringType))
+            {
+                return true;
+            }
+
+            var ns = declaringType.Namespace;
+            if (!string.IsNullOrEmpty(ns)
+                && (ns.StartsWith("Npgsql", StringComparison.Ordinal)
+                    || ns.StartsWith("Microsoft.Data.Sqlite", StringComparison.Ordinal)))
+            {
+                return true;
+            }
+        }
+
+        var message = ex.Message;
+        return message.Contains("Keyword not supported", StringComparison.OrdinalIgnoreCase)
+            || message.Contains("initialization string", StringComparison.OrdinalIgnoreCase)
+            || message.Contains("Couldn't set", StringComparison.OrdinalIgnoreCase)
+            || message.Contains("Invalid value for key", StringComparison.OrdinalIgnoreCase)
+            || message.Contains("Format of the initialization", StringComparison.OrdinalIgnoreCase);
     }
 }
 

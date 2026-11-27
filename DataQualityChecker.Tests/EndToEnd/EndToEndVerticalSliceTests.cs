@@ -80,7 +80,9 @@ public sealed class EndToEndVerticalSliceTests : IAsyncLifetime
 
     public ValueTask DisposeAsync()
     {
-        Environment.SetEnvironmentVariable("DQC_TEST_TARGET_SUBSCRIBERS", null);
+        Environment.SetEnvironmentVariable("DQC_TARGET_SUBSCRIBERS", null);
+        Environment.SetEnvironmentVariable("SECURITY__HMACSECRET", null);
+        Environment.SetEnvironmentVariable("DQC_TARGET_BAD_CONN", null);
         SqliteConnection.ClearAllPools();
         if (Directory.Exists(_tempDir))
         {
@@ -94,7 +96,7 @@ public sealed class EndToEndVerticalSliceTests : IAsyncLifetime
     public async Task ApiEndToEnd_CustomersAndSubscribers_PersistsZeroPiiAndSupportsDualPathPreview()
     {
         var ct = TestContext.Current.CancellationToken;
-        Environment.SetEnvironmentVariable("DQC_TEST_TARGET_SUBSCRIBERS", _targetConnStr);
+        Environment.SetEnvironmentVariable("DQC_TARGET_SUBSCRIBERS", _targetConnStr);
 
         await using var factory = CreateFactory(disableLivePreview: false);
         using var client = factory.CreateClient();
@@ -174,7 +176,7 @@ public sealed class EndToEndVerticalSliceTests : IAsyncLifetime
             new RunScanHttpRequest(
                 "Subscribers PII-PK E2E",
                 DatabaseDialect.Sqlite,
-                ConnectionEnvVar: "DQC_TEST_TARGET_SUBSCRIBERS",
+                ConnectionEnvVar: "DQC_TARGET_SUBSCRIBERS",
                 SchemaName: "main",
                 TableName: "subscribers",
                 PrimaryKeyColumn: "email",
@@ -318,6 +320,104 @@ public sealed class EndToEndVerticalSliceTests : IAsyncLifetime
         dirtyReport.ShouldContain("ISSUES_FOUND (2)");
         dirtyReport.ShouldNotContain("RO123456");
         dirtyReport.ShouldNotContain("Bob MissingEmail");
+    }
+
+    [Fact]
+    public async Task ApiScan_RejectsNonAllowlistedEnvVarSecretReflection_With400AndNoStore()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        Environment.SetEnvironmentVariable("SECURITY__HMACSECRET", "ProdHmacKey9876543210==");
+
+        try
+        {
+            await using var factory = CreateFactory(disableLivePreview: false);
+            using var client = factory.CreateClient();
+
+            var response = await client.PostAsJsonAsync(
+                "/api/v1/scans",
+                new RunScanHttpRequest(
+                    "Blocked Env Var Test",
+                    DatabaseDialect.Sqlite,
+                    ConnectionEnvVar: "SECURITY__HMACSECRET",
+                    SchemaName: "main",
+                    TableName: "customers",
+                    PrimaryKeyColumn: "id",
+                    NotNullColumns: ["email"]),
+                JsonOptions,
+                ct);
+
+            response.StatusCode.ShouldBe(HttpStatusCode.BadRequest);
+            response.Headers.CacheControl?.NoStore.ShouldBeTrue();
+
+            var body = await response.Content.ReadAsStringAsync(ct);
+            body.Contains("prodhmackey", StringComparison.OrdinalIgnoreCase).ShouldBeFalse();
+        }
+        finally
+        {
+            Environment.SetEnvironmentVariable("SECURITY__HMACSECRET", null);
+        }
+    }
+
+    [Fact]
+    public async Task ApiScan_ScrubsMalformedConnectionStringErrors_ForHeaderAndEnvVar_With400AndNoStore()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        const string malformedSecretConn = "SuperSecretValue987654==";
+        Environment.SetEnvironmentVariable("DQC_TARGET_BAD_CONN", malformedSecretConn);
+
+        try
+        {
+            await using var factory = CreateFactory(disableLivePreview: false);
+            using var client = factory.CreateClient();
+
+            foreach (var dialect in new[] { DatabaseDialect.Sqlite, DatabaseDialect.PostgreSql })
+            {
+                var schemaName = dialect == DatabaseDialect.Sqlite ? "main" : "public";
+
+                using var headerReq = new HttpRequestMessage(HttpMethod.Post, "/api/v1/scans")
+                {
+                    Content = JsonContent.Create(
+                        new RunScanHttpRequest(
+                            "Malformed Header Conn Test",
+                            dialect,
+                            ConnectionEnvVar: null,
+                            SchemaName: schemaName,
+                            TableName: "customers",
+                            PrimaryKeyColumn: "id",
+                            NotNullColumns: ["email"]),
+                        options: JsonOptions)
+                };
+                headerReq.Headers.Add(ConnectionStringResolver.TargetConnectionHeaderName, malformedSecretConn);
+
+                var headerRes = await client.SendAsync(headerReq, ct);
+                headerRes.StatusCode.ShouldBe(HttpStatusCode.BadRequest);
+                headerRes.Headers.CacheControl?.NoStore.ShouldBeTrue();
+                var headerBody = await headerRes.Content.ReadAsStringAsync(ct);
+                headerBody.Contains("supersecretvalue", StringComparison.OrdinalIgnoreCase).ShouldBeFalse();
+
+                var envRes = await client.PostAsJsonAsync(
+                    "/api/v1/scans",
+                    new RunScanHttpRequest(
+                        "Malformed Env Conn Test",
+                        dialect,
+                        ConnectionEnvVar: "DQC_TARGET_BAD_CONN",
+                        SchemaName: schemaName,
+                        TableName: "customers",
+                        PrimaryKeyColumn: "id",
+                        NotNullColumns: ["email"]),
+                    JsonOptions,
+                    ct);
+
+                envRes.StatusCode.ShouldBe(HttpStatusCode.BadRequest);
+                envRes.Headers.CacheControl?.NoStore.ShouldBeTrue();
+                var envBody = await envRes.Content.ReadAsStringAsync(ct);
+                envBody.Contains("supersecretvalue", StringComparison.OrdinalIgnoreCase).ShouldBeFalse();
+            }
+        }
+        finally
+        {
+            Environment.SetEnvironmentVariable("DQC_TARGET_BAD_CONN", null);
+        }
     }
 
     private WebApplicationFactory<Program> CreateFactory(bool disableLivePreview)

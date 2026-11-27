@@ -8,17 +8,9 @@ public static class ConnectionStringResolver
 {
     public const string TargetConnectionHeaderName = "X-Dqc-Target-Connection";
     public const string EnvSourcePrefix = "env:";
+    private const int MaxSanitizedEnvVarLength = 64;
 
-    private static readonly string[] BlockedEnvVarPrefixes =
-    [
-        "DQC_HMAC",
-        "CONNECTIONSTRINGS",
-        "ASPNETCORE_",
-        "DOTNET_",
-        "AWS_",
-        "AZURE_",
-        "GOOGLE_"
-    ];
+    public static readonly IReadOnlyList<string> AllowedEnvVarPrefixes = ["DQC_TARGET_", "DQC_CONN_"];
 
     public static ResolvedConnection Resolve(
         string? inlineOrHeaderConnection,
@@ -46,10 +38,10 @@ public static class ConnectionStringResolver
         }
 
         var trimmedEnvName = envName.Trim();
-        if (IsBlockedInternalEnvVar(trimmedEnvName))
+        if (!IsAllowedTargetEnvVar(trimmedEnvName))
         {
             throw new InvalidOperationException(
-                $"Environment variable '{trimmedEnvName}' is restricted and cannot be read as a target database connection.");
+                $"Environment variable '{SanitizeEnvVarNameForError(trimmedEnvName)}' is not permitted. Target connection environment variables must use the 'DQC_TARGET_' or 'DQC_CONN_' prefix.");
         }
 
         var value = Environment.GetEnvironmentVariable(trimmedEnvName);
@@ -62,17 +54,47 @@ public static class ConnectionStringResolver
         return new ResolvedConnection(value, $"{EnvSourcePrefix}{trimmedEnvName}");
     }
 
-    private static bool IsBlockedInternalEnvVar(string envVarName)
+    public static bool IsAllowedTargetEnvVar(string? envVarName)
     {
-        foreach (var prefix in BlockedEnvVarPrefixes)
+        if (string.IsNullOrWhiteSpace(envVarName))
         {
-            if (envVarName.StartsWith(prefix, StringComparison.OrdinalIgnoreCase))
+            return false;
+        }
+
+        foreach (var ch in envVarName)
+        {
+            var isAsciiWordChar = ch is (>= 'A' and <= 'Z') or (>= 'a' and <= 'z') or (>= '0' and <= '9') or '_';
+            if (!isAsciiWordChar)
+            {
+                return false;
+            }
+        }
+
+        foreach (var prefix in AllowedEnvVarPrefixes)
+        {
+            if (envVarName.StartsWith(prefix, StringComparison.OrdinalIgnoreCase)
+                && envVarName.Length > prefix.Length)
             {
                 return true;
             }
         }
 
-        return string.Equals(envVarName, "PATH", StringComparison.OrdinalIgnoreCase);
+        return false;
+    }
+
+    private static string SanitizeEnvVarNameForError(string value)
+    {
+        var length = Math.Min(value.Length, MaxSanitizedEnvVarLength);
+        return string.Create(length, value, static (span, src) =>
+        {
+            for (var i = 0; i < span.Length; i++)
+            {
+                var ch = src[i];
+                span[i] = ch is (>= 'A' and <= 'Z') or (>= 'a' and <= 'z') or (>= '0' and <= '9') or '_' or ':' or '-'
+                    ? ch
+                    : '_';
+            }
+        });
     }
 }
 

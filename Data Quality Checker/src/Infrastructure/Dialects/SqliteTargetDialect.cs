@@ -1,6 +1,7 @@
 using System.Data;
 using System.Data.Common;
 using DataQualityChecker.Domain.Enums;
+using DataQualityChecker.Domain.Security;
 using Microsoft.Data.Sqlite;
 
 namespace DataQualityChecker.Infrastructure.Dialects;
@@ -29,6 +30,31 @@ public sealed class SqliteTargetDialect : AnsiSqlDialectBase
     {
         var quotedColumn = QuoteIdentifier(columnName);
         return $"({quotedColumn} IS NULL OR TRIM(CAST({quotedColumn} AS TEXT), ' ' || char(9) || char(10) || char(13)) = '')";
+    }
+
+    protected override string BuildNonSurrogatePrimaryKeyPredicate(
+        string qualifiedQuotedPkExpr,
+        string primaryKeyColumn)
+    {
+        var allowFullInt64 = PiiKeyGuard.IsExplicitSurrogateIdColumn(primaryKeyColumn);
+        var v = $"CAST({qualifiedQuotedPkExpr} AS TEXT)";
+
+        var uuidN = $"(LENGTH({v}) = 32 AND {v} NOT GLOB '*[^0-9a-fA-F]*')";
+        var uuidD =
+            $"(LENGTH({v}) = 36 AND SUBSTR({v}, 9, 1) = '-' AND SUBSTR({v}, 14, 1) = '-' AND SUBSTR({v}, 19, 1) = '-' AND SUBSTR({v}, 24, 1) = '-' AND LENGTH(REPLACE({v}, '-', '')) = 32 AND REPLACE({v}, '-', '') NOT GLOB '*[^0-9a-fA-F]*')";
+
+        var posLenBound = allowFullInt64
+            ? $"(LENGTH({v}) < 19 OR (LENGTH({v}) = 19 AND {v} <= '9223372036854775807'))"
+            : $"LENGTH({v}) <= 8";
+
+        var negLenBound = allowFullInt64
+            ? $"(LENGTH({v}) < 20 OR (LENGTH({v}) = 20 AND {v} <= '-9223372036854775808'))"
+            : $"LENGTH({v}) <= 9";
+
+        var canonicalInt =
+            $"({v} = '0' OR (SUBSTR({v}, 1, 1) GLOB '[1-9]' AND {v} NOT GLOB '*[^0-9]*' AND {posLenBound}) OR (SUBSTR({v}, 1, 1) = '-' AND SUBSTR({v}, 2, 1) GLOB '[1-9]' AND SUBSTR({v}, 2) NOT GLOB '*[^0-9]*' AND {negLenBound}))";
+
+        return $"NOT ({uuidN} OR {uuidD} OR {canonicalInt})";
     }
 
     public override async Task<DbConnection> OpenReadOnlyConnectionAsync(
