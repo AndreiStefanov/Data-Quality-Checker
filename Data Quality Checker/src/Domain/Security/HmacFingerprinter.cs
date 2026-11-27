@@ -33,6 +33,27 @@ public sealed class HmacFingerprinter
     }
 
     /// <summary>
+    /// Resolves the canonical default schema name for a database dialect.
+    /// </summary>
+    public static string ResolveEffectiveSchema(DatabaseDialect dialect, string? schemaName)
+    {
+        if (!string.IsNullOrWhiteSpace(schemaName))
+        {
+            var trimmed = schemaName.Trim();
+            return dialect == DatabaseDialect.Sqlite && trimmed.Equals("main", StringComparison.OrdinalIgnoreCase)
+                ? "main"
+                : trimmed;
+        }
+
+        return dialect switch
+        {
+            DatabaseDialect.Sqlite => "main",
+            DatabaseDialect.SqlServer => "dbo",
+            _ => "public"
+        };
+    }
+
+    /// <summary>
     /// Computes a collision-resistant, length-prefixed HMAC-SHA256 lowercase hex digest for a failing row locator.
     /// </summary>
     public string ComputeRowFingerprint(
@@ -47,13 +68,23 @@ public sealed class HmacFingerprinter
         ArgumentException.ThrowIfNullOrWhiteSpace(primaryKeyColumn);
         ArgumentNullException.ThrowIfNull(rawPrimaryKeyValue);
 
+        var normalizedSchema = dialect == DatabaseDialect.Sqlite
+            ? schemaName.Trim().ToLowerInvariant()
+            : schemaName;
+        var normalizedTable = dialect == DatabaseDialect.Sqlite
+            ? tableName.Trim().ToLowerInvariant()
+            : tableName;
+        var normalizedPkColumn = dialect == DatabaseDialect.Sqlite
+            ? primaryKeyColumn.Trim().ToLowerInvariant()
+            : primaryKeyColumn;
+
         // Length-prefix every field so embedded delimiters in identifiers or keys cannot collide.
         ReadOnlySpan<string> segments =
         [
             dialect.ToString(),
-            schemaName,
-            tableName,
-            primaryKeyColumn,
+            normalizedSchema,
+            normalizedTable,
+            normalizedPkColumn,
             rawPrimaryKeyValue
         ];
 

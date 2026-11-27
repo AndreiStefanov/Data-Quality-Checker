@@ -32,12 +32,8 @@ public sealed class SqliteTargetDialect : AnsiSqlDialectBase
 
     public override string FormatTableName(string? schemaName, string tableName)
     {
-        if (string.IsNullOrWhiteSpace(schemaName) || schemaName.Equals("main", StringComparison.OrdinalIgnoreCase))
-        {
-            return QuoteIdentifier(tableName);
-        }
-
-        return $"{QuoteIdentifier(schemaName)}.{QuoteIdentifier(tableName)}";
+        var effectiveSchema = HmacFingerprinter.ResolveEffectiveSchema(DatabaseDialect.Sqlite, schemaName);
+        return $"{QuoteIdentifier(effectiveSchema)}.{QuoteIdentifier(tableName)}";
     }
 
     public override string BuildNotNullOrEmptyPredicate(string columnName)
@@ -116,11 +112,8 @@ public sealed class SqliteTargetDialect : AnsiSqlDialectBase
                 new { PrimaryKeys = samplePks.ToArray(), Limit = limit });
         }
 
-        var schemaPrefix = string.IsNullOrWhiteSpace(schemaName) || schemaName.Equals("main", StringComparison.OrdinalIgnoreCase)
-            ? string.Empty
-            : $"{QuoteIdentifier(schemaName)}.";
-
-        var pragmaSql = $"PRAGMA {schemaPrefix}table_info({QuoteIdentifier(tableName)});";
+        var effectiveSchema = HmacFingerprinter.ResolveEffectiveSchema(DatabaseDialect.Sqlite, schemaName);
+        var pragmaSql = $"PRAGMA {QuoteIdentifier(effectiveSchema)}.table_info({QuoteIdentifier(tableName)});";
         var columns = await connection.QueryAsync(
             new CommandDefinition(
                 pragmaSql,

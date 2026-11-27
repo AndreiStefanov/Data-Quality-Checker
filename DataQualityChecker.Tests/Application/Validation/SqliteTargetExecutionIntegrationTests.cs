@@ -709,4 +709,54 @@ public sealed class SqliteTargetExecutionIntegrationTests : IAsyncLifetime
         sw.Stop();
         sw.Elapsed.ShouldBeLessThan(TimeSpan.FromSeconds(1));
     }
+
+    [Fact]
+    public async Task SqliteTargetDialect_QualifiesMainSchemaToPreventTempTableShadowing_AndProducesIdenticalHmacAcrossIdentifierCasing()
+    {
+        var ct = TestContext.Current.CancellationToken;
+
+        _sqliteDialect.FormatTableName(null, "customers").ShouldBe("\"main\".\"customers\"");
+        _sqliteDialect.FormatTableName("MAIN", "customers").ShouldBe("\"main\".\"customers\"");
+
+        var scalarLower = await _scalarExecutor.ExecuteAsync(
+            new ValidationTarget(Guid.NewGuid(), DatabaseDialect.Sqlite, _connectionString, "main", "customers", "id", IsPrimaryKeyPii: true),
+            [new NotNullOrEmptyRule("r_email", "email")],
+            _fingerprinter,
+            ct);
+
+        var scalarUpper = await _scalarExecutor.ExecuteAsync(
+            new ValidationTarget(Guid.NewGuid(), DatabaseDialect.Sqlite, _connectionString, "MAIN", "CUSTOMERS", "ID", IsPrimaryKeyPii: true),
+            [new NotNullOrEmptyRule("r_email", "EMAIL")],
+            _fingerprinter,
+            ct);
+
+        scalarUpper.Issues[0].Locators.Select(l => l.RowFingerprintHmac)
+            .ShouldBe(scalarLower.Issues[0].Locators.Select(l => l.RowFingerprintHmac));
+
+        var relLower = await _relationalExecutor.ExecuteAsync(
+            new ValidationTarget(Guid.NewGuid(), DatabaseDialect.Sqlite, _connectionString, "main", "vendors", "id", IsPrimaryKeyPii: true),
+            [new UniqueColumnRule("r_tax", "tax_id")],
+            _fingerprinter,
+            ct);
+
+        var relUpper = await _relationalExecutor.ExecuteAsync(
+            new ValidationTarget(Guid.NewGuid(), DatabaseDialect.Sqlite, _connectionString, "MAIN", "VENDORS", "ID", IsPrimaryKeyPii: true),
+            [new UniqueColumnRule("r_tax", "TAX_ID")],
+            _fingerprinter,
+            ct);
+
+        relUpper.Issues[0].Locators.Select(l => l.RowFingerprintHmac)
+            .ShouldBe(relLower.Issues[0].Locators.Select(l => l.RowFingerprintHmac));
+
+        HmacFingerprinter.ResolveEffectiveSchema(DatabaseDialect.SqlServer, null).ShouldBe("dbo");
+
+        var scalarBlankSchema = await _scalarExecutor.ExecuteAsync(
+            new ValidationTarget(Guid.NewGuid(), DatabaseDialect.Sqlite, _connectionString, "", "customers", "id", IsPrimaryKeyPii: true),
+            [new NotNullOrEmptyRule("r_email", "email")],
+            _fingerprinter,
+            ct);
+
+        scalarBlankSchema.Issues[0].Locators.Select(l => l.RowFingerprintHmac)
+            .ShouldBe(scalarLower.Issues[0].Locators.Select(l => l.RowFingerprintHmac));
+    }
 }

@@ -22,6 +22,7 @@ using Xunit;
 
 namespace DataQualityChecker.Tests.EndToEnd;
 
+[Collection(DataQualityChecker.Tests.Presentation.Cli.CliAndStartupExitCodeCollection.Name)]
 public sealed class EndToEndVerticalSliceTests : IAsyncLifetime
 {
     private static readonly JsonSerializerOptions JsonOptions = new(JsonSerializerDefaults.Web)

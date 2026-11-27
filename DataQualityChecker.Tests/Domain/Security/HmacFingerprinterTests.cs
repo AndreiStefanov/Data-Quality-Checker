@@ -76,4 +76,38 @@ public sealed class HmacFingerprinterTests
         pgHash.ShouldNotBe(sqlHash);
         pgHash.ShouldNotBe(otherKeyHash);
     }
+
+    [Theory]
+    [InlineData(DatabaseDialect.Sqlite, null, "main")]
+    [InlineData(DatabaseDialect.Sqlite, "", "main")]
+    [InlineData(DatabaseDialect.Sqlite, "MAIN", "main")]
+    [InlineData(DatabaseDialect.Sqlite, " temp ", "temp")]
+    [InlineData(DatabaseDialect.SqlServer, null, "dbo")]
+    [InlineData(DatabaseDialect.PostgreSql, null, "public")]
+    [InlineData(DatabaseDialect.MySql, "  ", "public")]
+    [InlineData(DatabaseDialect.PostgreSql, " erp ", "erp")]
+    public void ResolveEffectiveSchema_UnifiesDefaultsAcrossAllDialects(
+        DatabaseDialect dialect,
+        string? schemaName,
+        string expected)
+    {
+        HmacFingerprinter.ResolveEffectiveSchema(dialect, schemaName).ShouldBe(expected);
+    }
+
+    [Fact]
+    public void ComputeRowFingerprint_NormalizesCaseInsensitiveIdentifiersOnSqliteOnly()
+    {
+        var fp = new HmacFingerprinter(TestSecret);
+
+        var sqliteLower = fp.ComputeRowFingerprint(DatabaseDialect.Sqlite, "main", "customers", "id", "abc");
+        var sqliteUpper = fp.ComputeRowFingerprint(DatabaseDialect.Sqlite, "MAIN", "Customers", "Id", "abc");
+        sqliteUpper.ShouldBe(sqliteLower);
+
+        var sqliteDifferentCaseValue = fp.ComputeRowFingerprint(DatabaseDialect.Sqlite, "main", "customers", "id", "ABC");
+        sqliteDifferentCaseValue.ShouldNotBe(sqliteLower);
+
+        var pgLower = fp.ComputeRowFingerprint(DatabaseDialect.PostgreSql, "public", "customers", "id", "abc");
+        var pgMixed = fp.ComputeRowFingerprint(DatabaseDialect.PostgreSql, "public", "Customers", "id", "abc");
+        pgMixed.ShouldNotBe(pgLower);
+    }
 }

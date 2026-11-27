@@ -35,7 +35,7 @@ public sealed class ScanOrchestrator(
 
         var safeTable = SqlIdentifierValidator.ValidateIdentifier(request.TableName?.Trim(), nameof(request));
         var safePk = SqlIdentifierValidator.ValidateIdentifier(request.PrimaryKeyColumn?.Trim(), nameof(request));
-        var effectiveSchema = ResolveEffectiveSchema(request.Dialect, request.SchemaName);
+        var effectiveSchema = HmacFingerprinter.ResolveEffectiveSchema(request.Dialect, request.SchemaName);
         if (!string.IsNullOrWhiteSpace(effectiveSchema))
         {
             SqlIdentifierValidator.ValidateIdentifier(effectiveSchema, nameof(request));
@@ -276,21 +276,6 @@ public sealed class ScanOrchestrator(
 
         var hash = Convert.ToHexStringLower(SHA256.HashData(Encoding.UTF8.GetBytes(column)))[..16];
         return $"{prefix}:{column[..Math.Min(column.Length, 96)]}#{hash}";
-    }
-
-    private static string ResolveEffectiveSchema(DatabaseDialect dialect, string? schemaName)
-    {
-        if (!string.IsNullOrWhiteSpace(schemaName))
-        {
-            return schemaName.Trim();
-        }
-
-        return dialect switch
-        {
-            DatabaseDialect.Sqlite => "main",
-            DatabaseDialect.SqlServer => "dbo",
-            _ => "public"
-        };
     }
 
     private static IReadOnlyList<string> DeduplicateColumns(IReadOnlyList<string>? columns)

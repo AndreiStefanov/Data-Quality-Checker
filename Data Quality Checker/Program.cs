@@ -16,7 +16,7 @@ var isCliScan = args.Length > 0 && args[0].Equals("scan", StringComparison.Ordin
 Log.Logger = new LoggerConfiguration()
     .MinimumLevel.Is(isCliScan ? LogEventLevel.Warning : LogEventLevel.Information)
     .WriteTo.Console(new SanitizingTextFormatter())
-    .CreateBootstrapLogger();
+    .CreateLogger();
 
 try
 {
@@ -71,7 +71,6 @@ try
         options.SerializerOptions.Converters.Add(new JsonStringEnumConverter()));
 
     builder.Services.AddDqcValidationEngine(builder.Configuration, builder.Environment);
-    builder.Services.AddControllers();
     builder.Services.AddOpenApi();
 
     var app = builder.Build();
@@ -105,17 +104,50 @@ try
 
     app.MapGet("/healthz", async (DqcDbContext db, CancellationToken ct) =>
     {
-        var connection = db.Database.GetDbConnection();
-        await connection.OpenAsync(ct);
-        await using var cmd = connection.CreateCommand();
-        cmd.CommandText = "PRAGMA journal_mode;";
-        var journalMode = (await cmd.ExecuteScalarAsync(ct))?.ToString() ?? "unknown";
-        return Results.Ok(new { status = "healthy", storage = "sqlite", journalMode });
+        try
+        {
+            await db.Database.OpenConnectionAsync(ct);
+            try
+            {
+                await using var cmd = db.Database.GetDbConnection().CreateCommand();
+                cmd.CommandText = "PRAGMA journal_mode;";
+                var journalMode = (await cmd.ExecuteScalarAsync(ct))?.ToString() ?? "unknown";
+
+                if (!string.Equals(journalMode, "wal", StringComparison.OrdinalIgnoreCase))
+                {
+                    return Results.Json(
+                        new
+                        {
+                            status = "unhealthy",
+                            storage = "sqlite",
+                            journalMode,
+                            detail = "SQLite WAL journal mode is not active."
+                        },
+                        statusCode: StatusCodes.Status503ServiceUnavailable);
+                }
+
+                return Results.Ok(new { status = "healthy", storage = "sqlite", journalMode });
+            }
+            finally
+            {
+                await db.Database.CloseConnectionAsync();
+            }
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException || !ct.IsCancellationRequested)
+        {
+            Log.Warning(ex, "Health check failed for internal SQLite state store.");
+            return Results.Json(
+                new
+                {
+                    status = "unhealthy",
+                    storage = "sqlite",
+                    detail = "Internal state database health check failed."
+                },
+                statusCode: StatusCodes.Status503ServiceUnavailable);
+        }
     })
     .WithName("HealthCheck");
 
-    app.UseAuthorization();
-    app.MapControllers();
     app.MapScanEndpoints();
 
     await app.RunAsync();

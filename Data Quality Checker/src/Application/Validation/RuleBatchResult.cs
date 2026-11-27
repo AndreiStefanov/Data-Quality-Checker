@@ -24,9 +24,7 @@ internal static class RuleIssueFactory
         string? failurePredicateSql = null,
         bool hasUninspectedNonSurrogatePk = false)
     {
-        var effectiveSchema = string.IsNullOrWhiteSpace(target.SchemaName)
-            ? (target.Dialect == DatabaseDialect.Sqlite ? "main" : "public")
-            : target.SchemaName;
+        var effectiveSchema = HmacFingerprinter.ResolveEffectiveSchema(target.Dialect, target.SchemaName);
 
         var locatorBatch = PiiKeyGuard.BuildBoundedLocators(
             fingerprinter,

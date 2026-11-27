@@ -1,6 +1,33 @@
 @Data_Quality_Checker_HostAddress = http://localhost:5266
+@TargetConnection = Data Source=App_Data/sample_target.db
+@RunId = 00000000-0000-0000-0000-000000000000
+@IssueId = 00000000-0000-0000-0000-000000000000
 
-GET {{Data_Quality_Checker_HostAddress}}/weatherforecast/
+### Health check (verifies embedded SQLite WAL state store)
+GET {{Data_Quality_Checker_HostAddress}}/healthz
 Accept: application/json
 
-###
+### Execute a data quality scan with ephemeral target connection header
+POST {{Data_Quality_Checker_HostAddress}}/api/v1/scans
+Content-Type: application/json
+X-Dqc-Target-Connection: {{TargetConnection}}
+
+{
+  "name": "Customers Quality Check",
+  "dialect": "sqlite",
+  "schemaName": "main",
+  "tableName": "customers",
+  "primaryKeyColumn": "id",
+  "isPrimaryKeyPii": false,
+  "notNullColumns": ["email"],
+  "uniqueColumns": ["tax_id"]
+}
+
+### Preview failing rows ephemerally (masked by default; pass "unmask": true for raw values)
+POST {{Data_Quality_Checker_HostAddress}}/api/v1/runs/{{RunId}}/issues/{{IssueId}}/preview
+Content-Type: application/json
+X-Dqc-Target-Connection: {{TargetConnection}}
+
+{
+  "unmask": false
+}
