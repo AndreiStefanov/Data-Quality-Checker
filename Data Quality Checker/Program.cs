@@ -1,3 +1,4 @@
+using DataQualityChecker.Infrastructure.DependencyInjection;
 using DataQualityChecker.Infrastructure.Logging;
 using DataQualityChecker.Infrastructure.Persistence;
 using Microsoft.EntityFrameworkCore;
@@ -30,7 +31,8 @@ try
         options.UseSqlite(defaultConnectionString)
             .AddInterceptors(serviceProvider.GetRequiredService<SqlitePragmaConnectionInterceptor>()));
 
-    // Native .NET 10 OpenAPI + Scalar + Controllers
+    // Native .NET 10 OpenAPI + Scalar + Controllers + Validation Engine
+    builder.Services.AddDqcValidationEngine();
     builder.Services.AddControllers();
     builder.Services.AddOpenApi();
 
