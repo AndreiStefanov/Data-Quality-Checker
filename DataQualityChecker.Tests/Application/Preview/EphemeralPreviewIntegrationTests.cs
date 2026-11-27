@@ -1,4 +1,5 @@
 using System.Data.Common;
+using System.Globalization;
 using DataQualityChecker.Application.Orchestration;
 using DataQualityChecker.Application.Preview;
 using DataQualityChecker.Application.Security;
@@ -177,7 +178,7 @@ public sealed class EphemeralPreviewIntegrationTests : IAsyncLifetime
             ct);
 
         preview.Rows.Count.ShouldBe(2);
-        var returnedIds = preview.Rows.Select(r => Convert.ToString(r["id"])).OrderBy(x => x).ToArray();
+        var returnedIds = preview.Rows.Select(r => Convert.ToString(r["id"], CultureInfo.InvariantCulture)).OrderBy(x => x).ToArray();
         returnedIds.ShouldBe(["1002", "42"]);
     }
 
@@ -407,12 +408,12 @@ public sealed class EphemeralPreviewIntegrationTests : IAsyncLifetime
         var scalarPreview = await previewService.PreviewAsync(
             new IssuePreviewRequest(scalarSummary.RunId, scalarSummary.Issues[0].IssueId, _targetConnStr, null, Unmask: false),
             ct);
-        scalarPreview.Rows.Select(r => Convert.ToInt64(r["id"])).ShouldBe([56L, 57L, 58L, 59L, 60L]);
+        scalarPreview.Rows.Select(r => Convert.ToInt64(r["id"], CultureInfo.InvariantCulture)).ShouldBe([56L, 57L, 58L, 59L, 60L]);
 
         var uniquePreview = await previewService.PreviewAsync(
             new IssuePreviewRequest(uniqueSummary.RunId, uniqueSummary.Issues[0].IssueId, _targetConnStr, null, Unmask: false),
             ct);
-        uniquePreview.Rows.Select(r => Convert.ToInt64(r["id"])).ShouldBe([3L, 4L]);
+        uniquePreview.Rows.Select(r => Convert.ToInt64(r["id"], CultureInfo.InvariantCulture)).ShouldBe([3L, 4L]);
     }
 
     [Fact]
@@ -523,8 +524,6 @@ public sealed class EphemeralPreviewIntegrationTests : IAsyncLifetime
             => _inner.BuildUniqueSamplePrimaryKeysSql(schemaName, tableName, primaryKeyColumn, columnName, limit);
         public string BuildUniqueNonSurrogatePkProbeSql(string? schemaName, string tableName, string primaryKeyColumn, string columnName)
             => _inner.BuildUniqueNonSurrogatePkProbeSql(schemaName, tableName, primaryKeyColumn, columnName);
-        public string BuildPreviewByPrimaryKeysSql(string? schemaName, string tableName, string primaryKeyColumn)
-            => _inner.BuildPreviewByPrimaryKeysSql(schemaName, tableName, primaryKeyColumn);
         public Task<(string Sql, object Parameters)> PreparePreviewByPrimaryKeysAsync(
             DbConnection connection, DbTransaction? transaction, string? schemaName, string tableName, string primaryKeyColumn,
             IReadOnlyList<string> samplePks, int limit, int commandTimeoutSeconds,

@@ -1,7 +1,6 @@
 using System.Data.Common;
 using System.Globalization;
 using Dapper;
-using DataQualityChecker.Domain.Enums;
 using DataQualityChecker.Domain.Security;
 using DataQualityChecker.Domain.SystemEntities;
 
@@ -29,7 +28,7 @@ public interface IRelationalRuleExecutor
 
 public sealed class RelationalRuleExecutor(ISqlDialectFactory dialectFactory) : IRelationalRuleExecutor
 {
-    public async Task<RuleBatchResult> ExecuteAsync(
+    public Task<RuleBatchResult> ExecuteAsync(
         ValidationTarget target,
         IReadOnlyList<RelationalRuleDefinition> rules,
         HmacFingerprinter fingerprinter,
@@ -41,27 +40,14 @@ public sealed class RelationalRuleExecutor(ISqlDialectFactory dialectFactory) : 
 
         if (rules.Count == 0)
         {
-            return new RuleBatchResult(0, []);
+            return Task.FromResult(new RuleBatchResult(0, []));
         }
 
-        var dialect = dialectFactory.GetDialect(target.Dialect);
-        using var timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
-        timeoutCts.CancelAfter(TimeSpan.FromSeconds(dialect.DefaultCommandTimeoutSeconds));
-        var linkedCt = timeoutCts.Token;
-
-        try
-        {
-            await using var connection = await dialect.OpenReadOnlyConnectionAsync(target.ConnectionString, linkedCt);
-            await using var transaction = await dialect.BeginReadOnlyTransactionAsync(connection, linkedCt);
-
-            return await ExecuteAsync(target, rules, fingerprinter, connection, transaction, linkedCt);
-        }
-        catch (OperationCanceledException oce) when (timeoutCts.IsCancellationRequested && !cancellationToken.IsCancellationRequested)
-        {
-            throw new TimeoutException(
-                $"Target database scan exceeded the {dialect.DefaultCommandTimeoutSeconds}s timeout.",
-                oce);
-        }
+        return RuleExecutionHelper.ExecuteInScopedSnapshotAsync(
+            dialectFactory,
+            target,
+            (connection, transaction, ct) => ExecuteAsync(target, rules, fingerprinter, connection, transaction, ct),
+            cancellationToken);
     }
 
     public async Task<RuleBatchResult> ExecuteAsync(
@@ -128,32 +114,19 @@ public sealed class RelationalRuleExecutor(ISqlDialectFactory dialectFactory) : 
                             commandTimeout: dialect.DefaultCommandTimeoutSeconds,
                             cancellationToken: cancellationToken))).AsList();
 
-                    var hasUninspectedNonSurrogatePk = false;
-                    if (PiiKeyGuard.ResolveInitialStrategy(target.IsPrimaryKeyPii, target.PrimaryKeyColumn) == LocatorStrategy.SurrogatePkSample)
-                    {
-                        if (samplePks.Count == 0)
-                        {
-                            hasUninspectedNonSurrogatePk = true;
-                        }
-                        else if (samplePks.Count < failedCount
-                            && samplePks.All(pk => PiiKeyGuard.IsSafeSurrogatePkValue(pk, target.PrimaryKeyColumn)))
-                        {
-                            var probeSql = dialect.BuildUniqueNonSurrogatePkProbeSql(
-                                target.SchemaName,
-                                target.TableName,
-                                target.PrimaryKeyColumn,
-                                uniqueRule.ColumnName);
-
-                            var probeHit = await connection.QueryFirstOrDefaultAsync<int?>(
-                                new CommandDefinition(
-                                    probeSql,
-                                    transaction: transaction,
-                                    commandTimeout: dialect.DefaultCommandTimeoutSeconds,
-                                    cancellationToken: cancellationToken));
-
-                            hasUninspectedNonSurrogatePk = probeHit.HasValue;
-                        }
-                    }
+                    var hasUninspectedNonSurrogatePk = await RuleExecutionHelper.HasUninspectedNonSurrogatePkAsync(
+                        target,
+                        samplePks,
+                        failedCount,
+                        dialect,
+                        connection,
+                        transaction,
+                        () => dialect.BuildUniqueNonSurrogatePkProbeSql(
+                            target.SchemaName,
+                            target.TableName,
+                            target.PrimaryKeyColumn,
+                            uniqueRule.ColumnName),
+                        cancellationToken);
 
                     issues.Add(RuleIssueFactory.CreateIssue(
                         target,

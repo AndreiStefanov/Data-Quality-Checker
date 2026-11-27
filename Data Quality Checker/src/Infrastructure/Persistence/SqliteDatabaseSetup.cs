@@ -3,7 +3,7 @@ using Microsoft.Data.Sqlite;
 namespace DataQualityChecker.Infrastructure.Persistence;
 
 /// <summary>
-/// Ensures the parent directory for file-backed SQLite state databases exists before migrations execute.
+/// Shared SQLite file-path normalization and state-directory initialization helpers.
 /// </summary>
 public static class SqliteDatabaseSetup
 {
@@ -15,37 +15,62 @@ public static class SqliteDatabaseSetup
         }
 
         var builder = new SqliteConnectionStringBuilder(connectionString);
-        var dataSource = builder.DataSource;
-        if (string.IsNullOrWhiteSpace(dataSource)
-            || string.Equals(dataSource, ":memory:", StringComparison.OrdinalIgnoreCase)
-            || dataSource.StartsWith("file::memory:", StringComparison.OrdinalIgnoreCase)
-            || dataSource.Contains("mode=memory", StringComparison.OrdinalIgnoreCase)
-            || builder.Mode == SqliteOpenMode.Memory)
+        if (IsInMemoryDataSource(builder))
         {
             return;
         }
 
-        var path = dataSource.Trim();
-        if (path.StartsWith("file:", StringComparison.OrdinalIgnoreCase))
-        {
-            var queryIdx = path.IndexOf('?');
-            var withoutQuery = queryIdx >= 0 ? path[..queryIdx] : path;
-            path = withoutQuery.StartsWith("file://", StringComparison.OrdinalIgnoreCase)
-                && Uri.TryCreate(withoutQuery, UriKind.Absolute, out var fileUri)
-                && fileUri.IsFile
-                ? fileUri.LocalPath
-                : Uri.UnescapeDataString(withoutQuery[5..]);
-        }
-
-        if (string.IsNullOrWhiteSpace(path))
+        var fullPath = TryNormalizeFilePath(builder.DataSource);
+        if (fullPath is null)
         {
             return;
         }
 
-        var directory = Path.GetDirectoryName(Path.GetFullPath(path));
+        var directory = Path.GetDirectoryName(fullPath);
         if (!string.IsNullOrWhiteSpace(directory))
         {
             Directory.CreateDirectory(directory);
         }
+    }
+
+    internal static bool IsInMemoryDataSource(SqliteConnectionStringBuilder builder)
+        => builder.Mode == SqliteOpenMode.Memory
+            || string.Equals(builder.DataSource, ":memory:", StringComparison.OrdinalIgnoreCase)
+            || builder.DataSource.StartsWith("file::memory:", StringComparison.OrdinalIgnoreCase)
+            || builder.DataSource.Contains("mode=memory", StringComparison.OrdinalIgnoreCase);
+
+    internal static string? TryNormalizeFilePath(string? rawDataSource)
+    {
+        if (string.IsNullOrWhiteSpace(rawDataSource))
+        {
+            return null;
+        }
+
+        var path = rawDataSource.Trim();
+        if (path.StartsWith("file:", StringComparison.OrdinalIgnoreCase))
+        {
+            var queryIdx = path.IndexOf('?');
+            var withoutQuery = queryIdx >= 0 ? path[..queryIdx] : path;
+            if (withoutQuery.StartsWith("file://", StringComparison.OrdinalIgnoreCase)
+                && Uri.TryCreate(withoutQuery, UriKind.Absolute, out var fileUri)
+                && fileUri.IsFile)
+            {
+                path = fileUri.LocalPath;
+            }
+            else
+            {
+                path = Uri.UnescapeDataString(withoutQuery[5..]);
+                if (OperatingSystem.IsWindows()
+                    && path.Length >= 3
+                    && path[0] == '/'
+                    && char.IsAsciiLetter(path[1])
+                    && path[2] == ':')
+                {
+                    path = path[1..];
+                }
+            }
+        }
+
+        return string.IsNullOrWhiteSpace(path) ? null : Path.GetFullPath(path);
     }
 }

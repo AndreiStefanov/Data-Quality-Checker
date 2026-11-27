@@ -1,3 +1,4 @@
+using System.Globalization;
 using System.Net;
 using System.Net.Http.Headers;
 using System.Net.Http.Json;
@@ -22,7 +23,7 @@ using Xunit;
 
 namespace DataQualityChecker.Tests.EndToEnd;
 
-[Collection(DataQualityChecker.Tests.Presentation.Cli.CliAndStartupExitCodeCollection.Name)]
+[Collection(DataQualityChecker.Tests.Presentation.Cli.ProcessGlobalTestGroup.Name)]
 public sealed class EndToEndVerticalSliceTests : IAsyncLifetime
 {
     private static readonly JsonSerializerOptions JsonOptions = new(JsonSerializerDefaults.Web)
@@ -233,7 +234,7 @@ public sealed class EndToEndVerticalSliceTests : IAsyncLifetime
             INNER JOIN FoundIssues f ON l.FoundIssueId = f.Id
             WHERE f.LocatorStrategy = 'EphemeralPredicateOnly' AND l.SurrogatePkValue IS NOT NULL;
             """;
-        var leakedPiiPks = Convert.ToInt64(await checkPiiPksCmd.ExecuteScalarAsync(ct));
+        var leakedPiiPks = Convert.ToInt64(await checkPiiPksCmd.ExecuteScalarAsync(ct), CultureInfo.InvariantCulture);
         leakedPiiPks.ShouldBe(0);
     }
 
@@ -534,11 +535,11 @@ public sealed class EndToEndVerticalSliceTests : IAsyncLifetime
             await stateConn.OpenAsync(ct);
             await using var cfgCountCmd = stateConn.CreateCommand();
             cfgCountCmd.CommandText = "SELECT COUNT(*) FROM ValidationConfigurations;";
-            Convert.ToInt64(await cfgCountCmd.ExecuteScalarAsync(ct)).ShouldBe(0L);
+            Convert.ToInt64(await cfgCountCmd.ExecuteScalarAsync(ct), CultureInfo.InvariantCulture).ShouldBe(0L);
 
             await using var runCountCmd = stateConn.CreateCommand();
             runCountCmd.CommandText = "SELECT COUNT(*) FROM ValidationRuns;";
-            Convert.ToInt64(await runCountCmd.ExecuteScalarAsync(ct)).ShouldBe(0L);
+            Convert.ToInt64(await runCountCmd.ExecuteScalarAsync(ct), CultureInfo.InvariantCulture).ShouldBe(0L);
         }
 
         // 2. Missing table -> 422 ProblemDetails (not 500)
@@ -580,11 +581,11 @@ public sealed class EndToEndVerticalSliceTests : IAsyncLifetime
             await stateConn.OpenAsync(ct);
             await using var cfgCountCmd = stateConn.CreateCommand();
             cfgCountCmd.CommandText = "SELECT COUNT(*) FROM ValidationConfigurations WHERE TableName = 'customers';";
-            Convert.ToInt64(await cfgCountCmd.ExecuteScalarAsync(ct)).ShouldBe(1L);
+            Convert.ToInt64(await cfgCountCmd.ExecuteScalarAsync(ct), CultureInfo.InvariantCulture).ShouldBe(1L);
 
             await using var runCountCmd = stateConn.CreateCommand();
             runCountCmd.CommandText = "SELECT COUNT(*) FROM ValidationRuns WHERE Status = 'Completed';";
-            Convert.ToInt64(await runCountCmd.ExecuteScalarAsync(ct)).ShouldBe(2L);
+            Convert.ToInt64(await runCountCmd.ExecuteScalarAsync(ct), CultureInfo.InvariantCulture).ShouldBe(2L);
         }
     }
 

@@ -1,4 +1,6 @@
+using System.Data.Common;
 using System.Text.Json;
+using Dapper;
 using DataQualityChecker.Domain.Enums;
 using DataQualityChecker.Domain.Security;
 using DataQualityChecker.Domain.SystemEntities;
@@ -9,6 +11,71 @@ namespace DataQualityChecker.Application.Validation;
 /// Aggregate result produced by a scalar or relational rule execution batch.
 /// </summary>
 public sealed record RuleBatchResult(long TotalRows, IReadOnlyList<FoundIssue> Issues);
+
+internal static class RuleExecutionHelper
+{
+    public static async Task<RuleBatchResult> ExecuteInScopedSnapshotAsync(
+        ISqlDialectFactory dialectFactory,
+        ValidationTarget target,
+        Func<DbConnection, DbTransaction?, CancellationToken, Task<RuleBatchResult>> execute,
+        CancellationToken cancellationToken)
+    {
+        var dialect = dialectFactory.GetDialect(target.Dialect);
+        using var timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+        timeoutCts.CancelAfter(TimeSpan.FromSeconds(dialect.DefaultCommandTimeoutSeconds));
+        var linkedCt = timeoutCts.Token;
+
+        try
+        {
+            await using var connection = await dialect.OpenReadOnlyConnectionAsync(target.ConnectionString, linkedCt);
+            await using var transaction = await dialect.BeginReadOnlyTransactionAsync(connection, linkedCt);
+
+            return await execute(connection, transaction, linkedCt);
+        }
+        catch (OperationCanceledException oce) when (timeoutCts.IsCancellationRequested && !cancellationToken.IsCancellationRequested)
+        {
+            throw new TimeoutException(
+                $"Target database scan exceeded the {dialect.DefaultCommandTimeoutSeconds}s timeout.",
+                oce);
+        }
+    }
+
+    public static async Task<bool> HasUninspectedNonSurrogatePkAsync(
+        ValidationTarget target,
+        IReadOnlyList<string> samplePks,
+        long failedCount,
+        ISqlDialect dialect,
+        DbConnection connection,
+        DbTransaction? transaction,
+        Func<string> buildProbeSql,
+        CancellationToken cancellationToken)
+    {
+        if (PiiKeyGuard.ResolveInitialStrategy(target.IsPrimaryKeyPii, target.PrimaryKeyColumn) != LocatorStrategy.SurrogatePkSample)
+        {
+            return false;
+        }
+
+        if (samplePks.Count == 0)
+        {
+            return true;
+        }
+
+        if (samplePks.Count >= failedCount
+            || !samplePks.All(pk => PiiKeyGuard.IsSafeSurrogatePkValue(pk, target.PrimaryKeyColumn)))
+        {
+            return false;
+        }
+
+        var probeHit = await connection.QueryFirstOrDefaultAsync<int?>(
+            new CommandDefinition(
+                buildProbeSql(),
+                transaction: transaction,
+                commandTimeout: dialect.DefaultCommandTimeoutSeconds,
+                cancellationToken: cancellationToken));
+
+        return probeHit.HasValue;
+    }
+}
 
 internal static class RuleIssueFactory
 {

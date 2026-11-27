@@ -12,9 +12,15 @@ namespace DataQualityChecker.Infrastructure.DependencyInjection;
 /// <summary>
 /// Registers target SQL dialects, split scalar/relational executors, orchestration, and live preview services.
 /// </summary>
-public static class ValidationServiceCollectionExtensions
+public static partial class ValidationServiceCollectionExtensions
 {
     private const string DevOnlyFallbackHmacSecret = "dqc-dev-only-hmac-key-not-for-prod";
+
+    [LoggerMessage(
+        EventId = 1001,
+        Level = LogLevel.Warning,
+        Message = "DQC_HMAC_SECRET is not set; using development-only fallback HMAC key. Do not use in production.")]
+    private static partial void LogDevFallbackHmacSecretWarning(ILogger logger);
 
     public static IServiceCollection AddDqcValidationEngine(
         this IServiceCollection services,
@@ -41,8 +47,7 @@ public static class ValidationServiceCollectionExtensions
                         "DQC_HMAC_SECRET must be configured with at least 16 bytes outside Development.");
                 }
 
-                logger.LogWarning(
-                    "DQC_HMAC_SECRET is not set; using development-only fallback HMAC key. Do not use in production.");
+                LogDevFallbackHmacSecretWarning(logger);
                 configuredSecret = DevOnlyFallbackHmacSecret;
             }
 

@@ -41,7 +41,7 @@ public sealed class PostgresDialect : AnsiSqlDialectBase
 
     public override string FormatTableName(string? schemaName, string tableName)
     {
-        var effectiveSchema = string.IsNullOrWhiteSpace(schemaName) ? "public" : schemaName;
+        var effectiveSchema = HmacFingerprinter.ResolveEffectiveSchema(DatabaseDialect.PostgreSql, schemaName);
         return $"{QuoteIdentifier(effectiveSchema)}.{QuoteIdentifier(tableName)}";
     }
 
@@ -82,7 +82,7 @@ public sealed class PostgresDialect : AnsiSqlDialectBase
         ArgumentNullException.ThrowIfNull(connection);
         ArgumentNullException.ThrowIfNull(samplePks);
 
-        var effectiveSchema = string.IsNullOrWhiteSpace(schemaName) ? "public" : schemaName;
+        var effectiveSchema = HmacFingerprinter.ResolveEffectiveSchema(DatabaseDialect.PostgreSql, schemaName);
         var formattedTable = FormatTableName(effectiveSchema, tableName);
         var quotedPk = QuoteIdentifier(primaryKeyColumn);
         var quotedUniqueColumn = string.IsNullOrWhiteSpace(uniqueColumnName) ? null : QuoteIdentifier(uniqueColumnName);
@@ -158,7 +158,10 @@ public sealed class PostgresDialect : AnsiSqlDialectBase
             case "int2":
             case "int4":
             case "int8":
-                if (TryParseAllInt64(samplePks, out var int64Values))
+                if (TryParseAll(
+                    samplePks,
+                    static (string s, out long v) => long.TryParse(s, NumberStyles.AllowLeadingSign, CultureInfo.InvariantCulture, out v),
+                    out var int64Values))
                 {
                     return (directSql, new { PrimaryKeys = int64Values, Limit = limit });
                 }
@@ -166,7 +169,10 @@ public sealed class PostgresDialect : AnsiSqlDialectBase
                 break;
 
             case "numeric":
-                if (TryParseAllDecimals(samplePks, out var decimalValues))
+                if (TryParseAll(
+                    samplePks,
+                    static (string s, out decimal v) => decimal.TryParse(s, NumberStyles.AllowLeadingSign | NumberStyles.AllowDecimalPoint, CultureInfo.InvariantCulture, out v),
+                    out var decimalValues))
                 {
                     return (directSql, new { PrimaryKeys = decimalValues, Limit = limit });
                 }
@@ -174,7 +180,7 @@ public sealed class PostgresDialect : AnsiSqlDialectBase
                 break;
 
             case "uuid":
-                if (TryParseAllGuids(samplePks, out var guidValues))
+                if (TryParseAll(samplePks, static (string s, out Guid v) => Guid.TryParse(s, out v), out var guidValues))
                 {
                     return (directSql, new { PrimaryKeys = guidValues, Limit = limit });
                 }
@@ -192,40 +198,14 @@ public sealed class PostgresDialect : AnsiSqlDialectBase
         return (textFallbackSql, new { PrimaryKeys = samplePks.ToArray(), Limit = limit });
     }
 
-    private static bool TryParseAllInt64(IReadOnlyList<string> samplePks, out long[] values)
+    private delegate bool TryParseHandler<T>(string input, out T value);
+
+    private static bool TryParseAll<T>(IReadOnlyList<string> samplePks, TryParseHandler<T> tryParse, out T[] values)
     {
-        values = new long[samplePks.Count];
+        values = new T[samplePks.Count];
         for (var i = 0; i < samplePks.Count; i++)
         {
-            if (!long.TryParse(samplePks[i], NumberStyles.AllowLeadingSign, CultureInfo.InvariantCulture, out values[i]))
-            {
-                return false;
-            }
-        }
-
-        return samplePks.Count > 0;
-    }
-
-    private static bool TryParseAllDecimals(IReadOnlyList<string> samplePks, out decimal[] values)
-    {
-        values = new decimal[samplePks.Count];
-        for (var i = 0; i < samplePks.Count; i++)
-        {
-            if (!decimal.TryParse(samplePks[i], NumberStyles.AllowLeadingSign | NumberStyles.AllowDecimalPoint, CultureInfo.InvariantCulture, out values[i]))
-            {
-                return false;
-            }
-        }
-
-        return samplePks.Count > 0;
-    }
-
-    private static bool TryParseAllGuids(IReadOnlyList<string> samplePks, out Guid[] values)
-    {
-        values = new Guid[samplePks.Count];
-        for (var i = 0; i < samplePks.Count; i++)
-        {
-            if (!Guid.TryParse(samplePks[i], out values[i]))
+            if (!tryParse(samplePks[i], out values[i]))
             {
                 return false;
             }

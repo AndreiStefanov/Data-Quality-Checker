@@ -5,6 +5,7 @@ using System.Globalization;
 using Dapper;
 using DataQualityChecker.Domain.Enums;
 using DataQualityChecker.Domain.Security;
+using DataQualityChecker.Infrastructure.Persistence;
 using Microsoft.Data.Sqlite;
 using Microsoft.Extensions.Configuration;
 
@@ -210,9 +211,10 @@ public sealed class SqliteTargetDialect : AnsiSqlDialectBase
         ArgumentException.ThrowIfNullOrWhiteSpace(connectionString);
 
         var builder = new SqliteConnectionStringBuilder(connectionString);
-        if (!IsInMemoryDataSource(builder))
+        if (!SqliteDatabaseSetup.IsInMemoryDataSource(builder))
         {
-            var targetPath = NormalizeSqliteFilePath(builder.DataSource);
+            var targetPath = SqliteDatabaseSetup.TryNormalizeFilePath(builder.DataSource)
+                ?? throw new ArgumentException("SQLite target DataSource cannot be empty.", nameof(connectionString));
             var protectedPaths = BuildProtectedStateDbPaths();
 
             if (protectedPaths.Contains(targetPath))
@@ -250,12 +252,16 @@ public sealed class SqliteTargetDialect : AnsiSqlDialectBase
             else
             {
                 var stateBuilder = new SqliteConnectionStringBuilder(rawConnectionOrPath);
-                if (IsInMemoryDataSource(stateBuilder) || string.IsNullOrWhiteSpace(stateBuilder.DataSource))
+                if (SqliteDatabaseSetup.IsInMemoryDataSource(stateBuilder))
                 {
                     return;
                 }
 
-                fullPath = NormalizeSqliteFilePath(stateBuilder.DataSource);
+                fullPath = SqliteDatabaseSetup.TryNormalizeFilePath(stateBuilder.DataSource);
+                if (fullPath is null)
+                {
+                    return;
+                }
             }
 
             protectedPaths.Add(fullPath);
@@ -269,53 +275,6 @@ public sealed class SqliteTargetDialect : AnsiSqlDialectBase
         AddProtectedDb(_configuration?["Dqc:InternalStateConnectionString"], isPath: false);
 
         return protectedPaths;
-    }
-
-    private static bool IsInMemoryDataSource(SqliteConnectionStringBuilder builder)
-        => builder.Mode == SqliteOpenMode.Memory
-            || string.Equals(builder.DataSource, ":memory:", StringComparison.OrdinalIgnoreCase)
-            || builder.DataSource.StartsWith("file::memory:", StringComparison.OrdinalIgnoreCase)
-            || builder.DataSource.Contains("mode=memory", StringComparison.OrdinalIgnoreCase);
-
-    private static string NormalizeSqliteFilePath(string? rawDataSource)
-    {
-        if (string.IsNullOrWhiteSpace(rawDataSource))
-        {
-            throw new ArgumentException("SQLite target DataSource cannot be empty.", nameof(rawDataSource));
-        }
-
-        var path = rawDataSource.Trim();
-        if (path.StartsWith("file:", StringComparison.OrdinalIgnoreCase))
-        {
-            var queryIndex = path.IndexOf('?');
-            var withoutQuery = queryIndex >= 0 ? path[..queryIndex] : path;
-
-            if (withoutQuery.StartsWith("file://", StringComparison.OrdinalIgnoreCase)
-                && Uri.TryCreate(withoutQuery, UriKind.Absolute, out var fileUri)
-                && fileUri.IsFile)
-            {
-                path = fileUri.LocalPath;
-            }
-            else
-            {
-                path = Uri.UnescapeDataString(withoutQuery[5..]);
-                if (OperatingSystem.IsWindows()
-                    && path.Length >= 3
-                    && path[0] == '/'
-                    && char.IsAsciiLetter(path[1])
-                    && path[2] == ':')
-                {
-                    path = path[1..];
-                }
-            }
-        }
-
-        if (string.IsNullOrWhiteSpace(path))
-        {
-            throw new ArgumentException("SQLite target DataSource path cannot be empty.", nameof(rawDataSource));
-        }
-
-        return Path.GetFullPath(path);
     }
 
     public override Task<DbTransaction?> BeginReadOnlyTransactionAsync(
@@ -386,7 +345,17 @@ public sealed class SqliteTargetDialect : AnsiSqlDialectBase
             base.Dispose(disposing);
         }
 
-        public override ValueTask DisposeAsync() => InnerConnection.DisposeAsync();
+        public override async ValueTask DisposeAsync()
+        {
+            try
+            {
+                await InnerConnection.DisposeAsync().ConfigureAwait(false);
+            }
+            finally
+            {
+                await base.DisposeAsync().ConfigureAwait(false);
+            }
+        }
     }
 
     private sealed class CancellableSqliteCommand(
@@ -498,14 +467,14 @@ public sealed class SqliteTargetDialect : AnsiSqlDialectBase
                 var reader = await _inner.ExecuteReaderAsync(behavior, cancellationToken).ConfigureAwait(false);
                 return new CancellableSqliteDataReader(reader, registration, cancellationToken);
             }
-            catch (SqliteException ex) when (ex.SqliteErrorCode == 9 && cancellationToken.IsCancellationRequested)
+            catch (Exception ex)
             {
                 await registration.DisposeAsync().ConfigureAwait(false);
-                throw new OperationCanceledException(cancellationToken);
-            }
-            catch
-            {
-                await registration.DisposeAsync().ConfigureAwait(false);
+                if (ex is SqliteException { SqliteErrorCode: 9 } && cancellationToken.IsCancellationRequested)
+                {
+                    throw new OperationCanceledException(cancellationToken);
+                }
+
                 throw;
             }
         }
@@ -539,7 +508,17 @@ public sealed class SqliteTargetDialect : AnsiSqlDialectBase
             base.Dispose(disposing);
         }
 
-        public override ValueTask DisposeAsync() => _inner.DisposeAsync();
+        public override async ValueTask DisposeAsync()
+        {
+            try
+            {
+                await _inner.DisposeAsync().ConfigureAwait(false);
+            }
+            finally
+            {
+                await base.DisposeAsync().ConfigureAwait(false);
+            }
+        }
     }
 
     private sealed class CancellableSqliteDataReader(
@@ -580,11 +559,16 @@ public sealed class SqliteTargetDialect : AnsiSqlDialectBase
         public override int GetValues(object[] values) => innerReader.GetValues(values);
         public override bool IsDBNull(int ordinal) => innerReader.IsDBNull(ordinal);
 
-        public override bool Read()
+        public override bool Read() => ExecuteInterruptible(innerReader.Read);
+        public override Task<bool> ReadAsync(CancellationToken ct) => ExecuteInterruptibleAsync(() => innerReader.ReadAsync(ct), ct);
+        public override bool NextResult() => ExecuteInterruptible(innerReader.NextResult);
+        public override Task<bool> NextResultAsync(CancellationToken ct) => ExecuteInterruptibleAsync(() => innerReader.NextResultAsync(ct), ct);
+
+        private bool ExecuteInterruptible(Func<bool> action)
         {
             try
             {
-                return innerReader.Read();
+                return action();
             }
             catch (SqliteException ex) when (ex.SqliteErrorCode == 9 && cancellationToken.IsCancellationRequested)
             {
@@ -592,35 +576,11 @@ public sealed class SqliteTargetDialect : AnsiSqlDialectBase
             }
         }
 
-        public override async Task<bool> ReadAsync(CancellationToken ct)
+        private async Task<bool> ExecuteInterruptibleAsync(Func<Task<bool>> action, CancellationToken ct)
         {
             try
             {
-                return await innerReader.ReadAsync(ct).ConfigureAwait(false);
-            }
-            catch (SqliteException ex) when (ex.SqliteErrorCode == 9 && (cancellationToken.IsCancellationRequested || ct.IsCancellationRequested))
-            {
-                throw new OperationCanceledException(ct.IsCancellationRequested ? ct : cancellationToken);
-            }
-        }
-
-        public override bool NextResult()
-        {
-            try
-            {
-                return innerReader.NextResult();
-            }
-            catch (SqliteException ex) when (ex.SqliteErrorCode == 9 && cancellationToken.IsCancellationRequested)
-            {
-                throw new OperationCanceledException(cancellationToken);
-            }
-        }
-
-        public override async Task<bool> NextResultAsync(CancellationToken ct)
-        {
-            try
-            {
-                return await innerReader.NextResultAsync(ct).ConfigureAwait(false);
+                return await action().ConfigureAwait(false);
             }
             catch (SqliteException ex) when (ex.SqliteErrorCode == 9 && (cancellationToken.IsCancellationRequested || ct.IsCancellationRequested))
             {
@@ -647,8 +607,15 @@ public sealed class SqliteTargetDialect : AnsiSqlDialectBase
 
         public override async ValueTask DisposeAsync()
         {
-            await registration.DisposeAsync().ConfigureAwait(false);
-            await innerReader.DisposeAsync().ConfigureAwait(false);
+            try
+            {
+                await registration.DisposeAsync().ConfigureAwait(false);
+                await innerReader.DisposeAsync().ConfigureAwait(false);
+            }
+            finally
+            {
+                await base.DisposeAsync().ConfigureAwait(false);
+            }
         }
     }
 }

@@ -474,7 +474,7 @@ public sealed class ScanOrchestratorFailureLifecycleTests : IAsyncLifetime
         return new DqcDbContext(options);
     }
 
-    private static ISqlDialectFactory CreateDialectFactory() =>
+    private static SqlDialectFactory CreateDialectFactory() =>
         new SqlDialectFactory([new SqliteTargetDialect(), new PostgresDialect()]);
 
     private static HmacFingerprinter CreateFingerprinter() =>

@@ -57,21 +57,21 @@ public static class ScanEndpoints
             {
                 return Results.Problem(
                     title: "Target database timeout",
-                    detail: BuildSafeErrorDetail(ex),
+                    detail: SensitiveValueScrubber.ScrubExceptionMessage(ex),
                     statusCode: StatusCodes.Status504GatewayTimeout);
             }
             catch (DbException ex)
             {
                 return Results.Problem(
                     title: "Target database error",
-                    detail: BuildSafeErrorDetail(ex),
+                    detail: SensitiveValueScrubber.ScrubExceptionMessage(ex),
                     statusCode: StatusCodes.Status422UnprocessableEntity);
             }
             catch (Exception ex) when (ex is ArgumentException or MissingTargetConnectionException or InvalidOperationException or NotSupportedException)
             {
                 return Results.Problem(
                     title: "Invalid scan request",
-                    detail: BuildSafeErrorDetail(ex),
+                    detail: SensitiveValueScrubber.ScrubExceptionMessage(ex),
                     statusCode: StatusCodes.Status400BadRequest);
             }
         })
@@ -153,21 +153,21 @@ public static class ScanEndpoints
             {
                 return Results.Problem(
                     title: "Target database timeout",
-                    detail: BuildSafeErrorDetail(ex),
+                    detail: SensitiveValueScrubber.ScrubExceptionMessage(ex),
                     statusCode: StatusCodes.Status504GatewayTimeout);
             }
             catch (DbException ex)
             {
                 return Results.Problem(
                     title: "Target database error",
-                    detail: BuildSafeErrorDetail(ex),
+                    detail: SensitiveValueScrubber.ScrubExceptionMessage(ex),
                     statusCode: StatusCodes.Status422UnprocessableEntity);
             }
             catch (Exception ex) when (ex is ArgumentException or MissingTargetConnectionException or InvalidOperationException or NotSupportedException)
             {
                 return Results.Problem(
                     title: "Invalid preview request",
-                    detail: BuildSafeErrorDetail(ex),
+                    detail: SensitiveValueScrubber.ScrubExceptionMessage(ex),
                     statusCode: StatusCodes.Status400BadRequest);
             }
         })
@@ -181,43 +181,6 @@ public static class ScanEndpoints
         .ProducesProblem(StatusCodes.Status504GatewayTimeout);
 
         return endpoints;
-    }
-
-    private static string BuildSafeErrorDetail(Exception ex)
-    {
-        if (ex is ArgumentException && IsConnectionStringParsingException(ex))
-        {
-            return "The target database connection string is malformed or contains an unsupported option.";
-        }
-
-        return SensitiveValueScrubber.Scrub(ex.Message);
-    }
-
-    private static bool IsConnectionStringParsingException(Exception ex)
-    {
-        var declaringType = ex.TargetSite?.DeclaringType;
-        if (declaringType is not null)
-        {
-            if (typeof(DbConnectionStringBuilder).IsAssignableFrom(declaringType))
-            {
-                return true;
-            }
-
-            var ns = declaringType.Namespace;
-            if (!string.IsNullOrEmpty(ns)
-                && (ns.StartsWith("Npgsql", StringComparison.Ordinal)
-                    || ns.StartsWith("Microsoft.Data.Sqlite", StringComparison.Ordinal)))
-            {
-                return true;
-            }
-        }
-
-        var message = ex.Message;
-        return message.Contains("Keyword not supported", StringComparison.OrdinalIgnoreCase)
-            || message.Contains("initialization string", StringComparison.OrdinalIgnoreCase)
-            || message.Contains("Couldn't set", StringComparison.OrdinalIgnoreCase)
-            || message.Contains("Invalid value for key", StringComparison.OrdinalIgnoreCase)
-            || message.Contains("Format of the initialization", StringComparison.OrdinalIgnoreCase);
     }
 }
 

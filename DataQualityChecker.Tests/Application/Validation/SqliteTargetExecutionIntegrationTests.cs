@@ -1,4 +1,5 @@
 using System.Diagnostics;
+using System.Globalization;
 using DataQualityChecker.Application.Validation;
 using DataQualityChecker.Domain.Enums;
 using DataQualityChecker.Domain.Security;
@@ -14,8 +15,8 @@ public sealed class SqliteTargetExecutionIntegrationTests : IAsyncLifetime
     private readonly string _tempDir = Path.Combine(Path.GetTempPath(), "dqc-target-tests", Guid.NewGuid().ToString("N"));
     private readonly HmacFingerprinter _fingerprinter = new("dqc-unit-test-hmac-secret-key-32b");
     private readonly SqliteTargetDialect _sqliteDialect = new();
-    private readonly IScalarBatchExecutor _scalarExecutor;
-    private readonly IRelationalRuleExecutor _relationalExecutor;
+    private readonly ScalarBatchExecutor _scalarExecutor;
+    private readonly RelationalRuleExecutor _relationalExecutor;
     private string _connectionString = string.Empty;
 
     public SqliteTargetExecutionIntegrationTests()
@@ -291,7 +292,7 @@ public sealed class SqliteTargetExecutionIntegrationTests : IAsyncLifetime
             // First 100 rows (lexicographically) are small integers "1".."100".
             for (var i = 1; i <= 100; i++)
             {
-                pkParam.Value = i.ToString();
+                pkParam.Value = i.ToString(CultureInfo.InvariantCulture);
                 codeParam.Value = "DUP-SURROGATE";
                 await insert.ExecuteNonQueryAsync(ct);
             }
@@ -388,7 +389,7 @@ public sealed class SqliteTargetExecutionIntegrationTests : IAsyncLifetime
 
             foreach (var piiKey in naturalKeyPiiValues)
             {
-                pkParam.Value = long.Parse(piiKey);
+                pkParam.Value = long.Parse(piiKey, CultureInfo.InvariantCulture);
                 codeParam.Value = "DUP-2";
                 await insert.ExecuteNonQueryAsync(ct);
             }

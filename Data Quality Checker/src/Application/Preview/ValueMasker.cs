@@ -1,3 +1,4 @@
+using System.Buffers;
 using System.Globalization;
 using System.Text;
 using DataQualityChecker.Domain.Security;
@@ -10,6 +11,12 @@ namespace DataQualityChecker.Application.Preview;
 /// </summary>
 public static class ValueMasker
 {
+    private static readonly SearchValues<char> AllowedEmailLocalPartChars = SearchValues.Create(
+        "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789.!#$%&*+=?^_`{|}~-");
+
+    private static readonly SearchValues<char> AllowedEmailDomainLabelChars = SearchValues.Create(
+        "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-");
+
     public static IReadOnlyDictionary<string, object?> MaskRow(
         IDictionary<string, object> rawRow,
         string primaryKeyColumn,
@@ -100,12 +107,9 @@ public static class ValueMasker
         localPart = string.Empty;
         domainPart = string.Empty;
 
-        foreach (var ch in value)
+        if (value.Any(char.IsWhiteSpace))
         {
-            if (char.IsWhiteSpace(ch))
-            {
-                return false;
-            }
+            return false;
         }
 
         var atIndex = value.IndexOf('@');
@@ -116,37 +120,15 @@ public static class ValueMasker
 
         localPart = value[..atIndex];
         domainPart = value[(atIndex + 1)..];
-
-        if (!IsValidEmailLocalPart(localPart) || !IsValidEmailDomainPart(domainPart))
-        {
-            return false;
-        }
-
-        return true;
+        return IsValidEmailLocalPart(localPart) && IsValidEmailDomainPart(domainPart);
     }
 
     private static bool IsValidEmailLocalPart(string localPart)
-    {
-        if (localPart.Length is < 1 or > 64)
-        {
-            return false;
-        }
-
-        if (localPart[0] == '.' || localPart[^1] == '.' || localPart.Contains("..", StringComparison.Ordinal))
-        {
-            return false;
-        }
-
-        foreach (var ch in localPart)
-        {
-            if (!IsAllowedEmailLocalPartChar(ch))
-            {
-                return false;
-            }
-        }
-
-        return true;
-    }
+        => localPart.Length is >= 1 and <= 64
+            && localPart[0] != '.'
+            && localPart[^1] != '.'
+            && !localPart.Contains("..", StringComparison.Ordinal)
+            && !localPart.AsSpan().ContainsAnyExcept(AllowedEmailLocalPartChars);
 
     private static bool IsValidEmailDomainPart(string domainPart)
     {
@@ -163,51 +145,18 @@ public static class ValueMasker
 
         foreach (var label in labels)
         {
-            if (label.Length is < 1 or > 63)
+            if (label.Length is < 1 or > 63
+                || !char.IsAsciiLetterOrDigit(label[0])
+                || !char.IsAsciiLetterOrDigit(label[^1])
+                || label.AsSpan().ContainsAnyExcept(AllowedEmailDomainLabelChars))
             {
                 return false;
-            }
-
-            if (!IsAsciiAlphanumeric(label[0]) || !IsAsciiAlphanumeric(label[^1]))
-            {
-                return false;
-            }
-
-            foreach (var ch in label)
-            {
-                if (!IsAsciiAlphanumeric(ch) && ch != '-')
-                {
-                    return false;
-                }
             }
         }
 
         var tld = labels[^1];
-        if (tld.Length < 2)
-        {
-            return false;
-        }
-
-        foreach (var ch in tld)
-        {
-            if (!IsAsciiLetter(ch))
-            {
-                return false;
-            }
-        }
-
-        return true;
+        return tld.Length >= 2 && tld.All(char.IsAsciiLetter);
     }
-
-    private static bool IsAllowedEmailLocalPartChar(char ch) =>
-        IsAsciiAlphanumeric(ch)
-        || ch is '.' or '!' or '#' or '$' or '%' or '&' or '*' or '+' or '=' or '?' or '^' or '_' or '`' or '{' or '|' or '}' or '~' or '-';
-
-    private static bool IsAsciiAlphanumeric(char ch) =>
-        IsAsciiLetter(ch) || ch is >= '0' and <= '9';
-
-    private static bool IsAsciiLetter(char ch) =>
-        ch is (>= 'A' and <= 'Z') or (>= 'a' and <= 'z');
 
     private static object MaskNonString(object value) => value switch
     {
@@ -233,19 +182,16 @@ public static class ValueMasker
 
         var byteCount = 0;
         var charEnd = 0;
-        while (charEnd < primaryKeyColumn.Length)
+        foreach (var rune in primaryKeyColumn.EnumerateRunes())
         {
-            var runeLen = char.IsHighSurrogate(primaryKeyColumn[charEnd]) && charEnd + 1 < primaryKeyColumn.Length && char.IsLowSurrogate(primaryKeyColumn[charEnd + 1])
-                ? 2
-                : 1;
-            var runeBytes = Encoding.UTF8.GetByteCount(primaryKeyColumn.AsSpan(charEnd, runeLen));
+            var runeBytes = rune.Utf8SequenceLength;
             if (byteCount + runeBytes > 63)
             {
                 break;
             }
 
             byteCount += runeBytes;
-            charEnd += runeLen;
+            charEnd += rune.Utf16SequenceLength;
         }
 
         return string.Equals(column, primaryKeyColumn[..charEnd], StringComparison.OrdinalIgnoreCase);

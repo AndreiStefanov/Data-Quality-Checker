@@ -1,3 +1,4 @@
+using System.Data.Common;
 using System.Text.RegularExpressions;
 
 namespace DataQualityChecker.Infrastructure.Logging;
@@ -8,7 +9,9 @@ namespace DataQualityChecker.Infrastructure.Logging;
 /// </summary>
 public static partial class SensitiveValueScrubber
 {
-    private const string RedactedPlaceholder = "[REDACTED]";
+    internal const string RedactedPlaceholder = "[REDACTED]";
+    private const string MalformedConnectionStringMessage =
+        "The target database connection string is malformed or contains an unsupported option.";
 
     private static readonly string[] SensitiveKeyFragments =
     [
@@ -19,7 +22,6 @@ public static partial class SensitiveValueScrubber
         "connectionstring",
         "connstr",
         "apikey",
-        "api_key",
         "accesskey",
         "accountkey",
         "privatekey",
@@ -65,6 +67,49 @@ public static partial class SensitiveValueScrubber
         }
 
         return ScrubCore(input, ApplyScrubRegexes);
+    }
+
+    /// <summary>
+    /// Returns a safe, scrubbed user-facing error message for API ProblemDetails and CLI stderr,
+    /// replacing connection-string parser ArgumentExceptions so unknown keywords/secrets never reflect.
+    /// </summary>
+    public static string ScrubExceptionMessage(Exception ex)
+    {
+        ArgumentNullException.ThrowIfNull(ex);
+
+        if (ex is ArgumentException && IsConnectionStringParsingException(ex))
+        {
+            return MalformedConnectionStringMessage;
+        }
+
+        return Scrub(ex.Message);
+    }
+
+    private static bool IsConnectionStringParsingException(Exception ex)
+    {
+        var declaringType = ex.TargetSite?.DeclaringType;
+        if (declaringType is not null)
+        {
+            if (typeof(DbConnectionStringBuilder).IsAssignableFrom(declaringType))
+            {
+                return true;
+            }
+
+            var ns = declaringType.Namespace;
+            if (!string.IsNullOrEmpty(ns)
+                && (ns.StartsWith("Npgsql", StringComparison.Ordinal)
+                    || ns.StartsWith("Microsoft.Data.Sqlite", StringComparison.Ordinal)))
+            {
+                return true;
+            }
+        }
+
+        var message = ex.Message;
+        return message.Contains("Keyword not supported", StringComparison.OrdinalIgnoreCase)
+            || message.Contains("initialization string", StringComparison.OrdinalIgnoreCase)
+            || message.Contains("Couldn't set", StringComparison.OrdinalIgnoreCase)
+            || message.Contains("Invalid value for key", StringComparison.OrdinalIgnoreCase)
+            || message.Contains("Format of the initialization", StringComparison.OrdinalIgnoreCase);
     }
 
     internal static string ScrubCore(string input, Func<string, string> transform)

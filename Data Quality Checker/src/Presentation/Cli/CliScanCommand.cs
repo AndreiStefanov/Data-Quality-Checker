@@ -1,4 +1,3 @@
-using System.Data.Common;
 using DataQualityChecker.Application.Orchestration;
 using DataQualityChecker.Application.Security;
 using DataQualityChecker.Domain.Enums;
@@ -16,9 +15,6 @@ public static class CliScanCommand
         "Usage: scan --dialect <postgres|sqlite> (--connection <str> | --connection-env <VAR>) " +
         "--table <name> --pk <col> [--schema <name>] [--pii-pk] [--not-null <cols>] [--unique <cols>] [--name <label>] [--state-db <path|connstr>]";
 
-    private const string MalformedConnectionStringMessage =
-        "The target database connection string is malformed or contains an unsupported option.";
-
     public static async Task<int> ExecuteAsync(
         string[] args,
         ScanOrchestrator orchestrator,
@@ -33,7 +29,7 @@ public static class CliScanCommand
         }
         catch (ArgumentException ex)
         {
-            await error.WriteLineAsync($"Error: {BuildSafeErrorMessage(ex)}");
+            await error.WriteLineAsync($"Error: {SensitiveValueScrubber.ScrubExceptionMessage(ex)}");
             await error.WriteLineAsync(UsageText);
             return 2;
         }
@@ -64,7 +60,7 @@ public static class CliScanCommand
         }
         catch (Exception ex)
         {
-            await error.WriteLineAsync($"Scan failed: {ex.GetType().Name}: {BuildSafeErrorMessage(ex)}");
+            await error.WriteLineAsync($"Scan failed: {ex.GetType().Name}: {SensitiveValueScrubber.ScrubExceptionMessage(ex)}");
             return 2;
         }
     }
@@ -104,51 +100,9 @@ public static class CliScanCommand
         catch (ArgumentException ex)
         {
             normalizedStateDbConnStr = null;
-            errorMessage = BuildSafeErrorMessage(ex);
+            errorMessage = SensitiveValueScrubber.ScrubExceptionMessage(ex);
             return false;
         }
-    }
-
-    public static string? ExtractStateDbOverride(string[] args)
-        => TryValidateArgs(args, out var normalizedStateDbConnStr, out _)
-            ? normalizedStateDbConnStr
-            : null;
-
-    internal static string BuildSafeErrorMessage(Exception ex)
-    {
-        if (ex is ArgumentException && IsConnectionStringParsingException(ex))
-        {
-            return MalformedConnectionStringMessage;
-        }
-
-        return SensitiveValueScrubber.Scrub(ex.Message);
-    }
-
-    private static bool IsConnectionStringParsingException(Exception ex)
-    {
-        var declaringType = ex.TargetSite?.DeclaringType;
-        if (declaringType is not null)
-        {
-            if (typeof(DbConnectionStringBuilder).IsAssignableFrom(declaringType))
-            {
-                return true;
-            }
-
-            var ns = declaringType.Namespace;
-            if (!string.IsNullOrEmpty(ns)
-                && (ns.StartsWith("Npgsql", StringComparison.Ordinal)
-                    || ns.StartsWith("Microsoft.Data.Sqlite", StringComparison.Ordinal)))
-            {
-                return true;
-            }
-        }
-
-        var message = ex.Message;
-        return message.Contains("Keyword not supported", StringComparison.OrdinalIgnoreCase)
-            || message.Contains("initialization string", StringComparison.OrdinalIgnoreCase)
-            || message.Contains("Couldn't set", StringComparison.OrdinalIgnoreCase)
-            || message.Contains("Invalid value for key", StringComparison.OrdinalIgnoreCase)
-            || message.Contains("Format of the initialization", StringComparison.OrdinalIgnoreCase);
     }
 
     private static CliScanOptions ParseArgs(string[] args)
@@ -271,14 +225,10 @@ public static class CliScanCommand
         return args[++index];
     }
 
-    private static DatabaseDialect ParseDialect(string raw) => raw.Trim().ToLowerInvariant() switch
-    {
-        "postgres" or "postgresql" => DatabaseDialect.PostgreSql,
-        "sqlite" => DatabaseDialect.Sqlite,
-        "sqlserver" or "mssql" => DatabaseDialect.SqlServer,
-        "mysql" => DatabaseDialect.MySql,
-        _ => throw new ArgumentException($"Unsupported dialect '{raw}'.")
-    };
+    private static DatabaseDialect ParseDialect(string raw)
+        => DatabaseDialectJsonConverter.TryParseAlias(raw, out var dialect)
+            ? dialect
+            : throw new ArgumentException($"Unsupported dialect '{raw}'.");
 
     private static void AddCsvColumns(string rawCsv, List<string> target)
     {

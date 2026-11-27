@@ -278,7 +278,7 @@ public sealed class ScanOrchestrator(
         return $"{prefix}:{column[..Math.Min(column.Length, 96)]}#{hash}";
     }
 
-    private static IReadOnlyList<string> DeduplicateColumns(IReadOnlyList<string>? columns)
+    private static List<string> DeduplicateColumns(IReadOnlyList<string>? columns)
     {
         if (columns is null || columns.Count == 0)
         {

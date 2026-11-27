@@ -158,7 +158,7 @@ catch (Exception ex) when (ex is not HostAbortedException)
     Log.Fatal(ex, "Application terminated unexpectedly");
     if (isCliScan)
     {
-        await Console.Error.WriteLineAsync($"Error: {CliScanCommand.BuildSafeErrorMessage(ex)}");
+        await Console.Error.WriteLineAsync($"Error: {SensitiveValueScrubber.ScrubExceptionMessage(ex)}");
         return 2;
     }
 

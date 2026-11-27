@@ -15,12 +15,12 @@ using Xunit;
 namespace DataQualityChecker.Tests.Presentation.Cli;
 
 [CollectionDefinition(Name, DisableParallelization = true)]
-public sealed class CliAndStartupExitCodeCollection
+public sealed class ProcessGlobalTestGroup
 {
     public const string Name = "CliAndStartupExitCodeTests";
 }
 
-[Collection(CliAndStartupExitCodeCollection.Name)]
+[Collection(ProcessGlobalTestGroup.Name)]
 public sealed class CliAndStartupExitCodeTests
 {
     [Fact]

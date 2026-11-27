@@ -10,8 +10,6 @@ namespace DataQualityChecker.Infrastructure.Logging;
 /// </summary>
 public sealed class PiiRedactingLogEventEnricher : ILogEventEnricher
 {
-    private const string RedactedPlaceholder = "[REDACTED]";
-
     public void Enrich(LogEvent logEvent, ILogEventPropertyFactory propertyFactory)
     {
         ArgumentNullException.ThrowIfNull(logEvent);
@@ -22,9 +20,9 @@ public sealed class PiiRedactingLogEventEnricher : ILogEventEnricher
         {
             if (SensitiveValueScrubber.IsSensitivePropertyName(key))
             {
-                if (logEvent.Properties[key] is not ScalarValue { Value: RedactedPlaceholder })
+                if (logEvent.Properties[key] is not ScalarValue { Value: SensitiveValueScrubber.RedactedPlaceholder })
                 {
-                    logEvent.AddOrUpdateProperty(propertyFactory.CreateProperty(key, RedactedPlaceholder));
+                    logEvent.AddOrUpdateProperty(propertyFactory.CreateProperty(key, SensitiveValueScrubber.RedactedPlaceholder));
                 }
 
                 continue;
@@ -59,13 +57,13 @@ public sealed class PiiRedactingLogEventEnricher : ILogEventEnricher
                 {
                     if (SensitiveValueScrubber.IsSensitivePropertyName(prop.Name))
                     {
-                        if (prop.Value is ScalarValue { Value: RedactedPlaceholder })
+                        if (prop.Value is ScalarValue { Value: SensitiveValueScrubber.RedactedPlaceholder })
                         {
                             updatedProps.Add(prop);
                         }
                         else
                         {
-                            updatedProps.Add(new LogEventProperty(prop.Name, new ScalarValue(RedactedPlaceholder)));
+                            updatedProps.Add(new LogEventProperty(prop.Name, new ScalarValue(SensitiveValueScrubber.RedactedPlaceholder)));
                             changed = true;
                         }
 
@@ -110,13 +108,13 @@ public sealed class PiiRedactingLogEventEnricher : ILogEventEnricher
                     LogEventPropertyValue newVal;
                     if (SensitiveValueScrubber.IsSensitivePropertyName(keyString))
                     {
-                        if (dictVal is ScalarValue { Value: RedactedPlaceholder })
+                        if (dictVal is ScalarValue { Value: SensitiveValueScrubber.RedactedPlaceholder })
                         {
                             newVal = dictVal;
                         }
                         else
                         {
-                            newVal = new ScalarValue(RedactedPlaceholder);
+                            newVal = new ScalarValue(SensitiveValueScrubber.RedactedPlaceholder);
                             changed = true;
                         }
                     }

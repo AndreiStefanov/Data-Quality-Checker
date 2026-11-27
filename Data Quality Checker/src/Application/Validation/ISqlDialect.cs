@@ -54,11 +54,6 @@ public interface ISqlDialect
         string primaryKeyColumn,
         string columnName);
 
-    string BuildPreviewByPrimaryKeysSql(
-        string? schemaName,
-        string tableName,
-        string primaryKeyColumn);
-
     Task<(string Sql, object Parameters)> PreparePreviewByPrimaryKeysAsync(
         DbConnection connection,
         DbTransaction? transaction,

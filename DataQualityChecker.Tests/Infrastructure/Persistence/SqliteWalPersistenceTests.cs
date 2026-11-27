@@ -1,3 +1,4 @@
+using System.Globalization;
 using DataQualityChecker.Domain.Enums;
 using DataQualityChecker.Domain.Security;
 using DataQualityChecker.Domain.SystemEntities;
@@ -41,7 +42,7 @@ public sealed class SqliteWalPersistenceTests
 
             await using var fkCmd = conn.CreateCommand();
             fkCmd.CommandText = "PRAGMA foreign_keys;";
-            var fkEnabled = Convert.ToInt32(await fkCmd.ExecuteScalarAsync(ct));
+            var fkEnabled = Convert.ToInt32(await fkCmd.ExecuteScalarAsync(ct), CultureInfo.InvariantCulture);
             fkEnabled.ShouldBe(1);
 
             var config = new ValidationConfiguration

@@ -1,4 +1,5 @@
 using System.Data.Common;
+using System.Globalization;
 using System.Text;
 using DataQualityChecker.Application.Validation;
 using DataQualityChecker.Domain.Enums;
@@ -55,11 +56,11 @@ public abstract class AnsiSqlDialectBase : ISqlDialect
             }
 
             sb.AppendLine(",");
-            sb.Append($"    COALESCE(SUM(CASE WHEN {check.FailurePredicateSql} THEN 1 ELSE 0 END), 0) AS \"{safeAlias}\"");
+            sb.Append(CultureInfo.InvariantCulture, $"    COALESCE(SUM(CASE WHEN {check.FailurePredicateSql} THEN 1 ELSE 0 END), 0) AS \"{safeAlias}\"");
         }
 
         sb.AppendLine();
-        sb.Append($"FROM {formattedTable};");
+        sb.Append(CultureInfo.InvariantCulture, $"FROM {formattedTable};");
         return sb.ToString();
     }
 
@@ -204,23 +205,6 @@ public abstract class AnsiSqlDialectBase : ISqlDialect
         string qualifiedQuotedPkExpr,
         string primaryKeyColumn);
 
-    public string BuildPreviewByPrimaryKeysSql(
-        string? schemaName,
-        string tableName,
-        string primaryKeyColumn)
-    {
-        var formattedTable = FormatTableName(schemaName, tableName);
-        var quotedPk = QuoteIdentifier(primaryKeyColumn);
-
-        return $"""
-            SELECT *
-            FROM {formattedTable}
-            WHERE {quotedPk} IN @PrimaryKeys
-            ORDER BY {quotedPk} ASC
-            LIMIT @Limit;
-            """;
-    }
-
     public abstract Task<(string Sql, object Parameters)> PreparePreviewByPrimaryKeysAsync(
         DbConnection connection,
         DbTransaction? transaction,
@@ -245,13 +229,13 @@ public abstract class AnsiSqlDialectBase : ISqlDialect
         if (!string.IsNullOrWhiteSpace(additionalFailurePredicateSql))
         {
             whereBuilder.AppendLine();
-            whereBuilder.Append($"  AND {additionalFailurePredicateSql}");
+            whereBuilder.Append(CultureInfo.InvariantCulture, $"  AND {additionalFailurePredicateSql}");
         }
 
         if (!string.IsNullOrWhiteSpace(quotedUniqueColumn))
         {
             whereBuilder.AppendLine();
-            whereBuilder.Append($"  AND {quotedUniqueColumn} IN (SELECT {quotedUniqueColumn} FROM {formattedTable} WHERE {quotedUniqueColumn} IS NOT NULL GROUP BY {quotedUniqueColumn} HAVING COUNT(*) > 1)");
+            whereBuilder.Append(CultureInfo.InvariantCulture, $"  AND {quotedUniqueColumn} IN (SELECT {quotedUniqueColumn} FROM {formattedTable} WHERE {quotedUniqueColumn} IS NOT NULL GROUP BY {quotedUniqueColumn} HAVING COUNT(*) > 1)");
         }
 
         var orderBy = string.IsNullOrWhiteSpace(quotedUniqueColumn)

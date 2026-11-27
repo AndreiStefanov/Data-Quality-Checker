@@ -13,8 +13,6 @@ namespace DataQualityChecker.Infrastructure.Logging;
 /// </summary>
 public sealed class PiiRedactingDestructuringPolicy : IDestructuringPolicy
 {
-    private const string RedactedPlaceholder = "[REDACTED]";
-
     public bool TryDestructure(
         object value,
         ILogEventPropertyValueFactory propertyValueFactory,
@@ -68,7 +66,7 @@ public sealed class PiiRedactingDestructuringPolicy : IDestructuringPolicy
 
             if (SensitiveValueScrubber.IsSensitivePropertyName(property.Name))
             {
-                logProperties.Add(new LogEventProperty(property.Name, new ScalarValue(RedactedPlaceholder)));
+                logProperties.Add(new LogEventProperty(property.Name, new ScalarValue(SensitiveValueScrubber.RedactedPlaceholder)));
                 continue;
             }
 
@@ -161,7 +159,7 @@ public sealed class PiiRedactingDestructuringPolicy : IDestructuringPolicy
         }
 
         var scrubbedValue = SensitiveValueScrubber.IsSensitivePropertyName(keyString)
-            ? new ScalarValue(RedactedPlaceholder)
+            ? new ScalarValue(SensitiveValueScrubber.RedactedPlaceholder)
             : DestructureValue(entryVal, propertyValueFactory);
 
         entries[scalarKey] = scrubbedValue;
@@ -180,22 +178,8 @@ public sealed class PiiRedactingDestructuringPolicy : IDestructuringPolicy
     }
 
     private static bool IsGenericKeyValueEnumerable(Type type)
-    {
-        if (IsKeyValuePairEnumerableInterface(type))
-        {
-            return true;
-        }
-
-        foreach (var iface in type.GetInterfaces())
-        {
-            if (IsKeyValuePairEnumerableInterface(iface))
-            {
-                return true;
-            }
-        }
-
-        return false;
-    }
+        => IsKeyValuePairEnumerableInterface(type)
+            || type.GetInterfaces().Any(IsKeyValuePairEnumerableInterface);
 
     private static bool IsKeyValuePairEnumerableInterface(Type iface)
     {

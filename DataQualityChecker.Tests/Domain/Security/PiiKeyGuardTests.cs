@@ -1,3 +1,4 @@
+using System.Globalization;
 using DataQualityChecker.Domain.Enums;
 using DataQualityChecker.Domain.Security;
 using DataQualityChecker.Domain.SystemEntities;
@@ -148,7 +149,7 @@ public sealed class PiiKeyGuardTests
     public void BuildBoundedLocators_RuntimeNonSurrogateValue_DowngradesAndScrubsEarlierRows()
     {
         // Even if the non-surrogate PK appears past the 100-item cap, the batch must downgrade and scrub all buffered PKs.
-        var pks = Enumerable.Range(1, 105).Select(i => i.ToString()).Append("alice@acme.com");
+        var pks = Enumerable.Range(1, 105).Select(i => i.ToString(CultureInfo.InvariantCulture)).Append("alice@acme.com");
 
         var batch = PiiKeyGuard.BuildBoundedLocators(
             _fingerprinter,
@@ -170,7 +171,7 @@ public sealed class PiiKeyGuardTests
     {
         var pks = Enumerable.Range(1, 150)
             .Concat(Enumerable.Range(1, 30))
-            .Select(i => i.ToString());
+            .Select(i => i.ToString(CultureInfo.InvariantCulture));
 
         var batch = PiiKeyGuard.BuildBoundedLocators(
             _fingerprinter,
@@ -184,13 +185,13 @@ public sealed class PiiKeyGuardTests
         batch.EffectiveStrategy.ShouldBe(LocatorStrategy.SurrogatePkSample);
         batch.WasDowngradedAtRuntime.ShouldBeFalse();
         batch.Locators.Count.ShouldBe(PiiKeyGuard.MaxSampleLocators);
-        batch.Locators.Select(l => l.SurrogatePkValue).ShouldBe(Enumerable.Range(1, 100).Select(i => i.ToString()));
+        batch.Locators.Select(l => l.SurrogatePkValue).ShouldBe(Enumerable.Range(1, 100).Select(i => i.ToString(CultureInfo.InvariantCulture)));
     }
 
     [Fact]
     public void BuildBoundedLocators_UninspectedNonSurrogatePkFlag_DowngradesAndScrubsBufferedSurrogates()
     {
-        var pks = Enumerable.Range(1, 100).Select(i => i.ToString());
+        var pks = Enumerable.Range(1, 100).Select(i => i.ToString(CultureInfo.InvariantCulture));
 
         var batch = PiiKeyGuard.BuildBoundedLocators(
             _fingerprinter,

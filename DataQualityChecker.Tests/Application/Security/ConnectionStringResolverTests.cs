@@ -4,7 +4,7 @@ using Xunit;
 
 namespace DataQualityChecker.Tests.Application.Security;
 
-[Collection(DataQualityChecker.Tests.Presentation.Cli.CliAndStartupExitCodeCollection.Name)]
+[Collection(DataQualityChecker.Tests.Presentation.Cli.ProcessGlobalTestGroup.Name)]
 public sealed class ConnectionStringResolverTests
 {
     [Theory]

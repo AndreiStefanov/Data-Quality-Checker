@@ -12,7 +12,7 @@ public interface ISqlDialectFactory
 
 public sealed class SqlDialectFactory(IEnumerable<ISqlDialect> dialects) : ISqlDialectFactory
 {
-    private readonly IReadOnlyDictionary<DatabaseDialect, ISqlDialect> _dialects =
+    private readonly Dictionary<DatabaseDialect, ISqlDialect> _dialects =
         dialects.ToDictionary(d => d.Dialect);
 
     public ISqlDialect GetDialect(DatabaseDialect dialect)
