@@ -1,10 +1,12 @@
-// Used for the system entity ValidationRunIdentifier
-namespace Data_Quality_Checker.Domain.Enums
+namespace DataQualityChecker.Domain.Enums;
+
+/// <summary>
+/// Execution status for a validation run.
+/// </summary>
+public enum ValidationRunStatus
 {
-    public enum ValidationRunStatus
-    {
-        Running, // Validation is running
-        Completed, // Validation is completed
-        Failed // Validation run has failed for whatever reason
-    }
+    Pending,
+    Running,
+    Completed,
+    Failed
 }

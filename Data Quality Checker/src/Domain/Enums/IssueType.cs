@@ -1,14 +1,16 @@
-namespace Data_Quality_Checker.Domain.Enums
+namespace DataQualityChecker.Domain.Enums;
+
+/// <summary>
+/// Core data quality dimensions evaluated across target tables.
+/// </summary>
+public enum IssueType
 {
-    public enum IssueType
-    {
-        Completness,
-        Duplication,
-        Seniority,
-        Accuracy,
-        Consistency,
-        Validity,
-        Uniqueness,
-        Integrity
-    }
+    Completeness,
+    Duplication,
+    Timeliness,
+    Accuracy,
+    Consistency,
+    Validity,
+    Uniqueness,
+    Integrity
 }

@@ -1,18 +1,25 @@
-// System entity for the type of issue that is found when performing a data check
-using Data_Quality_Checker.Domain.Enums;
+using DataQualityChecker.Domain.Enums;
 
-namespace Data_Quality_Checker.Domain.SystemEntities
+namespace DataQualityChecker.Domain.SystemEntities;
+
+/// <summary>
+/// Rule-level data quality failure summary. Strictly omits raw failing cell values (zero ActualValue PII).
+/// </summary>
+public class FoundIssue
 {
-    public class Issue
-    {
-        public Guid Id { get; set; } = Guid.NewGuid();
-        public Guid ValidationRunId { get; set; }
-        public required string RecordId { get; set; }
-        public required string SourceId { get; set; }
-        public required IssueType IssueType { get; set; }
-        public Severity Severity { get; set; }
-        public required string FieldName { get; set; }
-        public string? ActualValue { get; set; }
-        public required string Description { get; set; }
-    }
+    public Guid Id { get; set; } = Guid.NewGuid();
+    public Guid ValidationRunId { get; set; }
+    public required string RuleId { get; set; }
+    public required string TableName { get; set; }
+    public required string ColumnName { get; set; }
+    public IssueType IssueType { get; set; }
+    public DiagnosticCode DiagnosticCode { get; set; }
+    public Severity Severity { get; set; }
+    public RuleExecutionMode ExecutionMode { get; set; }
+    public long TotalRows { get; set; }
+    public long FailedCount { get; set; }
+    public LocatorStrategy LocatorStrategy { get; set; }
+    public required string RuleDefinitionJson { get; set; }
+    public required string Description { get; set; }
+    public ICollection<IssueLocator> Locators { get; set; } = new List<IssueLocator>();
 }

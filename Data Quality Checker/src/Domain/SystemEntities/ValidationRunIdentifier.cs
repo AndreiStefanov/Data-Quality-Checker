@@ -1,17 +1,19 @@
-// System entity for the identifying the instance of the validation check that occured
-using Data_Quality_Checker.Domain.Enums;
-using Microsoft.CodeAnalysis.Options;
+using DataQualityChecker.Domain.Enums;
 
-namespace Data_Quality_Checker.Domain.SystemEntities
+namespace DataQualityChecker.Domain.SystemEntities;
+
+/// <summary>
+/// Tracks a single execution run of a validation configuration against a target table.
+/// </summary>
+public class ValidationRunIdentifier
 {
-    public class ValidationRunIdentifier
-    {
-        public Guid Id { get; set; } = Guid.NewGuid();
-        public Guid ConfigurationId { get; set; }
-        public DateTime StartedAt { get; set; } = DateTime.UtcNow;
-        public DateTime? CompletedAt { get; set; } 
-        public ValidationRunStatus Status { get; set; } = ValidationRunStatus.Running;
-        public int TotalRecords { get; set; }
-        public EntityType EntityType { get; set; }
-    }
+    public Guid Id { get; set; } = Guid.NewGuid();
+    public Guid ConfigurationId { get; set; }
+    public DatabaseDialect Dialect { get; set; }
+    public required string SchemaName { get; set; }
+    public required string TableName { get; set; }
+    public DateTime StartedAt { get; set; } = DateTime.UtcNow;
+    public DateTime? CompletedAt { get; set; }
+    public ValidationRunStatus Status { get; set; } = ValidationRunStatus.Running;
+    public long TotalRecords { get; set; }
 }

@@ -1,15 +1,21 @@
-// System entity that defines the data validation check configuration created by the user
-using Data_Quality_Checker.Domain.Enums;
+using DataQualityChecker.Domain.Enums;
 
-namespace Data_Quality_Checker.Domain.SystemEntities
+namespace DataQualityChecker.Domain.SystemEntities;
+
+/// <summary>
+/// Schema-agnostic validation configuration targeting an operational SQL table.
+/// Never stores raw database connection strings or credentials in plaintext.
+/// </summary>
+public class ValidationConfiguration
 {
-    public class ValidationConfiguration
-    {
-        public Guid Id { get; set; } = Guid.NewGuid();
-        public required string Name { get; set; }
-        public EntityType EntityType { get; set; }
-        public required string EnabledRules { get; set; }
-        public required string Thresholds { get; set; }
-        public DateTime CreatedAt { get; set; } = DateTime.UtcNow;
-    }
+    public Guid Id { get; set; } = Guid.NewGuid();
+    public required string Name { get; set; }
+    public DatabaseDialect Dialect { get; set; }
+    public required string SourceIdentifier { get; set; }
+    public string SchemaName { get; set; } = "public";
+    public required string TableName { get; set; }
+    public required string PrimaryKeyColumn { get; set; }
+    public bool IsPrimaryKeyPii { get; set; }
+    public required string RulesJson { get; set; }
+    public DateTime CreatedAt { get; set; } = DateTime.UtcNow;
 }

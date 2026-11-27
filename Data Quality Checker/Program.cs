@@ -2,7 +2,7 @@ using DataQualityChecker.Infrastructure.Persistence;
 using Microsoft.EntityFrameworkCore;
 using Serilog;
 
-// Bootstrap logger prinde erorile de startup înainte ca Serilog să fie configurat complet
+// Bootstrap logger captures startup errors before Serilog is fully configured
 Log.Logger = new LoggerConfiguration()
     .WriteTo.Console()
     .CreateBootstrapLogger();
@@ -11,13 +11,12 @@ try
 {
     var builder = WebApplication.CreateBuilder(args);
 
-    // Serilog citește configurația din appsettings.json
     builder.Host.UseSerilog((context, services, config) => config
         .ReadFrom.Configuration(context.Configuration)
         .ReadFrom.Services(services)
         .Enrich.FromLogContext());
 
-    // EF Core cu SQL Server
+    // EF Core + SQL Server (replaced with Embedded SQLite in Task 3)
     builder.Services.AddDbContext<DqcDbContext>(options =>
         options.UseSqlServer(
             builder.Configuration.GetConnectionString("DefaultConnection")));
@@ -32,7 +31,7 @@ try
 
     var app = builder.Build();
 
-    // Auto-aplică migration-urile la startup esențial pentru Docker
+    // Auto-apply migrations at startup for Docker deployments
     using (var scope = app.Services.CreateScope())
     {
         var db = scope.ServiceProvider.GetRequiredService<DqcDbContext>();
