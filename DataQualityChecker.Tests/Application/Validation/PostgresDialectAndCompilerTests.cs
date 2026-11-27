@@ -150,6 +150,81 @@ public sealed class PostgresDialectAndCompilerTests
         ambiguousUniqueProbe.Split("AS d ON", StringSplitOptions.None)[0].ShouldNotContain("LIMIT");
     }
 
+    [Fact]
+    public void PostgresDialect_BuildTypedPostgresPreviewByPrimaryKeys_UsesCatalogTypeWithoutUnsafeGuessing()
+    {
+        var numericStringResult = PostgresDialect.BuildTypedPostgresPreviewByPrimaryKeys(
+            "\"public\".\"text_pk_table\"",
+            "\"id\"",
+            "varchar",
+            ["1001", "1002"],
+            50);
+        numericStringResult.Sql.ShouldContain("WHERE \"id\" IN @PrimaryKeys");
+        numericStringResult.Sql.ShouldNotContain("CAST(");
+        GetPrimaryKeysParameter(numericStringResult.Parameters).ShouldBeOfType<string[]>().ShouldBe(["1001", "1002"]);
+
+        var uuidStringResult = PostgresDialect.BuildTypedPostgresPreviewByPrimaryKeys(
+            "\"public\".\"text_uuid_table\"",
+            "\"id\"",
+            "text",
+            ["550e8400-e29b-41d4-a716-446655440000"],
+            50);
+        uuidStringResult.Sql.ShouldContain("WHERE \"id\" IN @PrimaryKeys");
+        uuidStringResult.Sql.ShouldNotContain("CAST(");
+        GetPrimaryKeysParameter(uuidStringResult.Parameters).ShouldBeOfType<string[]>();
+
+        var int8Result = PostgresDialect.BuildTypedPostgresPreviewByPrimaryKeys(
+            "\"public\".\"orders\"",
+            "\"id\"",
+            "int8",
+            ["10", "20"],
+            50);
+        int8Result.Sql.ShouldContain("WHERE \"id\" IN @PrimaryKeys");
+        GetPrimaryKeysParameter(int8Result.Parameters).ShouldBeOfType<long[]>().ShouldBe([10L, 20L]);
+
+        var int4Result = PostgresDialect.BuildTypedPostgresPreviewByPrimaryKeys(
+            "\"public\".\"orders\"",
+            "\"id\"",
+            "int4",
+            ["7"],
+            50);
+        GetPrimaryKeysParameter(int4Result.Parameters).ShouldBeOfType<long[]>().ShouldBe([7L]);
+
+        var uuidResult = PostgresDialect.BuildTypedPostgresPreviewByPrimaryKeys(
+            "\"public\".\"events\"",
+            "\"id\"",
+            "uuid",
+            ["550e8400-e29b-41d4-a716-446655440000"],
+            50);
+        uuidResult.Sql.ShouldContain("WHERE \"id\" IN @PrimaryKeys");
+        GetPrimaryKeysParameter(uuidResult.Parameters)
+            .ShouldBeOfType<Guid[]>()
+            .ShouldBe([Guid.Parse("550e8400-e29b-41d4-a716-446655440000")]);
+
+        var numericResult = PostgresDialect.BuildTypedPostgresPreviewByPrimaryKeys(
+            "\"public\".\"invoices\"",
+            "\"id\"",
+            "numeric",
+            ["12345678901234567890.5"],
+            50);
+        numericResult.Sql.ShouldContain("WHERE \"id\" IN @PrimaryKeys");
+        GetPrimaryKeysParameter(numericResult.Parameters)
+            .ShouldBeOfType<decimal[]>()
+            .ShouldBe([12345678901234567890.5m]);
+
+        var unknownResult = PostgresDialect.BuildTypedPostgresPreviewByPrimaryKeys(
+            "\"public\".\"custom_pk\"",
+            "\"id\"",
+            pgTypeName: null,
+            ["42"],
+            50);
+        unknownResult.Sql.ShouldContain("WHERE CAST(\"id\" AS TEXT) IN @PrimaryKeys");
+        GetPrimaryKeysParameter(unknownResult.Parameters).ShouldBeOfType<string[]>().ShouldBe(["42"]);
+    }
+
+    private static object GetPrimaryKeysParameter(object parameters)
+        => parameters.GetType().GetProperty("PrimaryKeys")!.GetValue(parameters)!;
+
     private static string NormalizeLineEndings(string sql)
         => sql.Replace("\r\n", "\n", StringComparison.Ordinal).Trim();
 }

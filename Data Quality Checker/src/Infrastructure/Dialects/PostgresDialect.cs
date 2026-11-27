@@ -1,5 +1,7 @@
 using System.Data;
 using System.Data.Common;
+using System.Globalization;
+using Dapper;
 using DataQualityChecker.Domain.Enums;
 using DataQualityChecker.Domain.Security;
 using Npgsql;
@@ -40,6 +42,164 @@ public sealed class PostgresDialect : AnsiSqlDialectBase
             : "0|-?[1-9][0-9]{0,7}";
 
         return $"(CAST({qualifiedQuotedPkExpr} AS TEXT) !~ '^({intPattern}|{uuidPattern})$')";
+    }
+
+    public override async Task<(string Sql, object Parameters)> PreparePreviewByPrimaryKeysAsync(
+        DbConnection connection,
+        DbTransaction? transaction,
+        string? schemaName,
+        string tableName,
+        string primaryKeyColumn,
+        IReadOnlyList<string> samplePks,
+        int limit,
+        int commandTimeoutSeconds,
+        CancellationToken cancellationToken = default)
+    {
+        ArgumentNullException.ThrowIfNull(connection);
+        ArgumentNullException.ThrowIfNull(samplePks);
+
+        var effectiveSchema = string.IsNullOrWhiteSpace(schemaName) ? "public" : schemaName;
+        var formattedTable = FormatTableName(effectiveSchema, tableName);
+        var quotedPk = QuoteIdentifier(primaryKeyColumn);
+
+        const string typeLookupSql = """
+            SELECT COALESCE(bt.typname, t.typname)
+            FROM pg_catalog.pg_attribute a
+            INNER JOIN pg_catalog.pg_class c ON c.oid = a.attrelid
+            INNER JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
+            INNER JOIN pg_catalog.pg_type t ON t.oid = a.atttypid
+            LEFT JOIN pg_catalog.pg_type bt ON bt.oid = t.typbasetype AND t.typtype = 'd'
+            WHERE n.nspname = @SchemaName
+              AND c.relname = @TableName
+              AND a.attname = @ColumnName
+              AND a.attnum > 0
+              AND NOT a.attisdropped
+            LIMIT 1;
+            """;
+
+        var pgTypeName = await connection.QueryFirstOrDefaultAsync<string?>(
+            new CommandDefinition(
+                typeLookupSql,
+                new
+                {
+                    SchemaName = effectiveSchema,
+                    TableName = tableName,
+                    ColumnName = primaryKeyColumn
+                },
+                transaction: transaction,
+                commandTimeout: commandTimeoutSeconds,
+                cancellationToken: cancellationToken));
+
+        return BuildTypedPostgresPreviewByPrimaryKeys(formattedTable, quotedPk, pgTypeName, samplePks, limit);
+    }
+
+    public static (string Sql, object Parameters) BuildTypedPostgresPreviewByPrimaryKeys(
+        string formattedTable,
+        string quotedPk,
+        string? pgTypeName,
+        IReadOnlyList<string> samplePks,
+        int limit)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(formattedTable);
+        ArgumentException.ThrowIfNullOrWhiteSpace(quotedPk);
+        ArgumentNullException.ThrowIfNull(samplePks);
+
+        var directSql = $"""
+            SELECT *
+            FROM {formattedTable}
+            WHERE {quotedPk} IN @PrimaryKeys
+            ORDER BY {quotedPk} ASC
+            LIMIT @Limit;
+            """;
+
+        var textFallbackSql = $"""
+            SELECT *
+            FROM {formattedTable}
+            WHERE CAST({quotedPk} AS TEXT) IN @PrimaryKeys
+            ORDER BY {quotedPk} ASC
+            LIMIT @Limit;
+            """;
+
+        var normalizedType = pgTypeName?.Trim().ToLowerInvariant();
+        switch (normalizedType)
+        {
+            case "int2":
+            case "int4":
+            case "int8":
+                if (TryParseAllInt64(samplePks, out var int64Values))
+                {
+                    return (directSql, new { PrimaryKeys = int64Values, Limit = limit });
+                }
+
+                break;
+
+            case "numeric":
+                if (TryParseAllDecimals(samplePks, out var decimalValues))
+                {
+                    return (directSql, new { PrimaryKeys = decimalValues, Limit = limit });
+                }
+
+                break;
+
+            case "uuid":
+                if (TryParseAllGuids(samplePks, out var guidValues))
+                {
+                    return (directSql, new { PrimaryKeys = guidValues, Limit = limit });
+                }
+
+                break;
+
+            case "text":
+            case "varchar":
+            case "bpchar":
+            case "name":
+            case "citext":
+                return (directSql, new { PrimaryKeys = samplePks.ToArray(), Limit = limit });
+        }
+
+        return (textFallbackSql, new { PrimaryKeys = samplePks.ToArray(), Limit = limit });
+    }
+
+    private static bool TryParseAllInt64(IReadOnlyList<string> samplePks, out long[] values)
+    {
+        values = new long[samplePks.Count];
+        for (var i = 0; i < samplePks.Count; i++)
+        {
+            if (!long.TryParse(samplePks[i], NumberStyles.AllowLeadingSign, CultureInfo.InvariantCulture, out values[i]))
+            {
+                return false;
+            }
+        }
+
+        return samplePks.Count > 0;
+    }
+
+    private static bool TryParseAllDecimals(IReadOnlyList<string> samplePks, out decimal[] values)
+    {
+        values = new decimal[samplePks.Count];
+        for (var i = 0; i < samplePks.Count; i++)
+        {
+            if (!decimal.TryParse(samplePks[i], NumberStyles.AllowLeadingSign | NumberStyles.AllowDecimalPoint, CultureInfo.InvariantCulture, out values[i]))
+            {
+                return false;
+            }
+        }
+
+        return samplePks.Count > 0;
+    }
+
+    private static bool TryParseAllGuids(IReadOnlyList<string> samplePks, out Guid[] values)
+    {
+        values = new Guid[samplePks.Count];
+        for (var i = 0; i < samplePks.Count; i++)
+        {
+            if (!Guid.TryParse(samplePks[i], out values[i]))
+            {
+                return false;
+            }
+        }
+
+        return samplePks.Count > 0;
     }
 
     public override async Task<DbConnection> OpenReadOnlyConnectionAsync(

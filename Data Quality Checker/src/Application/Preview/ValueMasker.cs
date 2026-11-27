@@ -82,20 +82,129 @@ public static class ValueMasker
             return "[WHITESPACE]";
         }
 
-        var atIndex = value.IndexOf('@');
-        if (atIndex >= 0 && atIndex < value.Length - 1)
+        if (IsSingleSyntacticEmail(value, out var localPart, out var domainPart))
         {
-            var localPart = value[..atIndex];
-            var domainPart = value[(atIndex + 1)..];
-            return localPart.Length == 0
-                ? $"***@{domainPart}"
-                : $"{localPart[0]}***@{domainPart}";
+            return $"{localPart[0]}***@{domainPart}";
         }
 
         return value.Length <= 4
             ? "***"
             : $"{value[0]}***{value[^2..]}";
     }
+
+    private static bool IsSingleSyntacticEmail(string value, out string localPart, out string domainPart)
+    {
+        localPart = string.Empty;
+        domainPart = string.Empty;
+
+        foreach (var ch in value)
+        {
+            if (char.IsWhiteSpace(ch))
+            {
+                return false;
+            }
+        }
+
+        var atIndex = value.IndexOf('@');
+        if (atIndex <= 0 || value.LastIndexOf('@') != atIndex)
+        {
+            return false;
+        }
+
+        localPart = value[..atIndex];
+        domainPart = value[(atIndex + 1)..];
+
+        if (!IsValidEmailLocalPart(localPart) || !IsValidEmailDomainPart(domainPart))
+        {
+            return false;
+        }
+
+        return true;
+    }
+
+    private static bool IsValidEmailLocalPart(string localPart)
+    {
+        if (localPart.Length is < 1 or > 64)
+        {
+            return false;
+        }
+
+        if (localPart[0] == '.' || localPart[^1] == '.' || localPart.Contains("..", StringComparison.Ordinal))
+        {
+            return false;
+        }
+
+        foreach (var ch in localPart)
+        {
+            if (!IsAllowedEmailLocalPartChar(ch))
+            {
+                return false;
+            }
+        }
+
+        return true;
+    }
+
+    private static bool IsValidEmailDomainPart(string domainPart)
+    {
+        if (domainPart.Length is < 3 or > 255)
+        {
+            return false;
+        }
+
+        var labels = domainPart.Split('.');
+        if (labels.Length < 2)
+        {
+            return false;
+        }
+
+        foreach (var label in labels)
+        {
+            if (label.Length is < 1 or > 63)
+            {
+                return false;
+            }
+
+            if (!IsAsciiAlphanumeric(label[0]) || !IsAsciiAlphanumeric(label[^1]))
+            {
+                return false;
+            }
+
+            foreach (var ch in label)
+            {
+                if (!IsAsciiAlphanumeric(ch) && ch != '-')
+                {
+                    return false;
+                }
+            }
+        }
+
+        var tld = labels[^1];
+        if (tld.Length < 2)
+        {
+            return false;
+        }
+
+        foreach (var ch in tld)
+        {
+            if (!IsAsciiLetter(ch))
+            {
+                return false;
+            }
+        }
+
+        return true;
+    }
+
+    private static bool IsAllowedEmailLocalPartChar(char ch) =>
+        IsAsciiAlphanumeric(ch)
+        || ch is '.' or '!' or '#' or '$' or '%' or '&' or '*' or '+' or '=' or '?' or '^' or '_' or '`' or '{' or '|' or '}' or '~' or '-';
+
+    private static bool IsAsciiAlphanumeric(char ch) =>
+        IsAsciiLetter(ch) || ch is >= '0' and <= '9';
+
+    private static bool IsAsciiLetter(char ch) =>
+        ch is (>= 'A' and <= 'Z') or (>= 'a' and <= 'z');
 
     private static object MaskNonString(object value) => value switch
     {

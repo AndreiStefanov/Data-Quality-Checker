@@ -1,6 +1,9 @@
+using System.Data.Common;
 using DataQualityChecker.Application.Orchestration;
 using DataQualityChecker.Application.Security;
 using DataQualityChecker.Domain.Enums;
+using DataQualityChecker.Infrastructure.Logging;
+using Microsoft.Data.Sqlite;
 
 namespace DataQualityChecker.Presentation.Cli;
 
@@ -9,6 +12,13 @@ namespace DataQualityChecker.Presentation.Cli;
 /// </summary>
 public static class CliScanCommand
 {
+    public const string UsageText =
+        "Usage: scan --dialect <postgres|sqlite> (--connection <str> | --connection-env <VAR>) " +
+        "--table <name> --pk <col> [--schema <name>] [--pii-pk] [--not-null <cols>] [--unique <cols>] [--name <label>] [--state-db <path|connstr>]";
+
+    private const string MalformedConnectionStringMessage =
+        "The target database connection string is malformed or contains an unsupported option.";
+
     public static async Task<int> ExecuteAsync(
         string[] args,
         ScanOrchestrator orchestrator,
@@ -23,10 +33,8 @@ public static class CliScanCommand
         }
         catch (ArgumentException ex)
         {
-            await error.WriteLineAsync($"Error: {ex.Message}");
-            await error.WriteLineAsync(
-                "Usage: scan --dialect <postgres|sqlite> (--connection <str> | --connection-env <VAR>) " +
-                "--table <name> --pk <col> [--schema <name>] [--pii-pk] [--not-null <cols>] [--unique <cols>] [--name <label>]");
+            await error.WriteLineAsync($"Error: {BuildSafeErrorMessage(ex)}");
+            await error.WriteLineAsync(UsageText);
             return 2;
         }
 
@@ -56,22 +64,91 @@ public static class CliScanCommand
         }
         catch (Exception ex)
         {
-            await error.WriteLineAsync($"Scan failed: {ex.GetType().Name}: {ex.Message}");
+            await error.WriteLineAsync($"Scan failed: {ex.GetType().Name}: {BuildSafeErrorMessage(ex)}");
             return 2;
         }
     }
 
-    public static string? ExtractStateDbOverride(string[] args)
+    public static string NormalizeStateDbConnectionString(string rawStateDb)
     {
-        for (var i = 0; i < args.Length - 1; i++)
+        if (string.IsNullOrWhiteSpace(rawStateDb))
         {
-            if (args[i].Equals("--state-db", StringComparison.OrdinalIgnoreCase))
+            throw new ArgumentException("--state-db must not be empty or whitespace.");
+        }
+
+        if (rawStateDb.Contains('=', StringComparison.Ordinal))
+        {
+            return new SqliteConnectionStringBuilder(rawStateDb).ConnectionString;
+        }
+
+        return new SqliteConnectionStringBuilder
+        {
+            DataSource = rawStateDb.Trim()
+        }.ConnectionString;
+    }
+
+    public static bool TryValidateArgs(
+        string[] args,
+        out string? normalizedStateDbConnStr,
+        out string? errorMessage)
+    {
+        ArgumentNullException.ThrowIfNull(args);
+
+        try
+        {
+            var options = ParseArgs(args);
+            normalizedStateDbConnStr = options.StateDbConnectionString;
+            errorMessage = null;
+            return true;
+        }
+        catch (ArgumentException ex)
+        {
+            normalizedStateDbConnStr = null;
+            errorMessage = BuildSafeErrorMessage(ex);
+            return false;
+        }
+    }
+
+    public static string? ExtractStateDbOverride(string[] args)
+        => TryValidateArgs(args, out var normalizedStateDbConnStr, out _)
+            ? normalizedStateDbConnStr
+            : null;
+
+    internal static string BuildSafeErrorMessage(Exception ex)
+    {
+        if (ex is ArgumentException && IsConnectionStringParsingException(ex))
+        {
+            return MalformedConnectionStringMessage;
+        }
+
+        return SensitiveValueScrubber.Scrub(ex.Message);
+    }
+
+    private static bool IsConnectionStringParsingException(Exception ex)
+    {
+        var declaringType = ex.TargetSite?.DeclaringType;
+        if (declaringType is not null)
+        {
+            if (typeof(DbConnectionStringBuilder).IsAssignableFrom(declaringType))
             {
-                return args[i + 1];
+                return true;
+            }
+
+            var ns = declaringType.Namespace;
+            if (!string.IsNullOrEmpty(ns)
+                && (ns.StartsWith("Npgsql", StringComparison.Ordinal)
+                    || ns.StartsWith("Microsoft.Data.Sqlite", StringComparison.Ordinal)))
+            {
+                return true;
             }
         }
 
-        return null;
+        var message = ex.Message;
+        return message.Contains("Keyword not supported", StringComparison.OrdinalIgnoreCase)
+            || message.Contains("initialization string", StringComparison.OrdinalIgnoreCase)
+            || message.Contains("Couldn't set", StringComparison.OrdinalIgnoreCase)
+            || message.Contains("Invalid value for key", StringComparison.OrdinalIgnoreCase)
+            || message.Contains("Format of the initialization", StringComparison.OrdinalIgnoreCase);
     }
 
     private static CliScanOptions ParseArgs(string[] args)
@@ -83,6 +160,7 @@ public static class CliScanCommand
         string? table = null;
         string? pk = null;
         string? name = null;
+        string? stateDbConnectionString = null;
         var isPiiPk = false;
         var notNull = new List<string>();
         var unique = new List<string>();
@@ -114,7 +192,7 @@ public static class CliScanCommand
                     name = RequireNextValue(args, ref i, "--name");
                     break;
                 case "--state-db":
-                    _ = RequireNextValue(args, ref i, "--state-db");
+                    stateDbConnectionString = NormalizeStateDbConnectionString(RequireNextValue(args, ref i, "--state-db"));
                     break;
                 case "--pii-pk":
                     if (i + 1 < args.Length && bool.TryParse(args[i + 1], out var parsedBool))
@@ -173,6 +251,7 @@ public static class CliScanCommand
             pk,
             isPiiPk,
             name,
+            stateDbConnectionString,
             notNull,
             unique);
     }
@@ -228,6 +307,7 @@ public static class CliScanCommand
         string PrimaryKeyColumn,
         bool IsPrimaryKeyPii,
         string? Name,
+        string? StateDbConnectionString,
         IReadOnlyList<string> NotNullColumns,
         IReadOnlyList<string> UniqueColumns);
 }

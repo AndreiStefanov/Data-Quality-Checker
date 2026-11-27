@@ -9,6 +9,7 @@ public sealed class ValueMaskerTests
     [Theory]
     [InlineData("alice@acme.com", "a***@acme.com")]
     [InlineData("a@domain.com", "a***@domain.com")]
+    [InlineData("jane.doe@secretcorp.test", "j***@secretcorp.test")]
     [InlineData("RO123456", "R***56")]
     [InlineData("Bob", "***")]
     [InlineData("   ", "[WHITESPACE]")]
@@ -174,5 +175,50 @@ public sealed class ValueMaskerTests
             isPrimaryKeyPii: false,
             unmask: false);
         datePk["id"].ShouldBe("***");
+    }
+
+    [Fact]
+    public void MaskString_FreeTextWithAtSign_MasksViaGeneralRuleWithoutLeakingSuffix()
+    {
+        var masked = ValueMasker.MaskString("Call @ 5pm: John Doe, SSN 123-45-6789");
+        masked.ShouldBe("C***89");
+        masked.ShouldNotContain("5pm");
+        masked.ShouldNotContain("123-45-6789");
+    }
+
+    [Fact]
+    public void MaskString_AtPrefixedHandles_MaskViaGeneralRuleWithoutLeakingHandle()
+    {
+        var longHandle = ValueMasker.MaskString("@secret_user_handle");
+        longHandle.ShouldBe("@***le");
+        longHandle.ShouldNotContain("secret_user_handle");
+
+        ValueMasker.MaskString("@bob").ShouldBe("***");
+    }
+
+    [Theory]
+    [InlineData("work@acme.com; personal.name@gmail.com")]
+    [InlineData("work@acme.com,personal@gmail.com")]
+    public void MaskString_MultiEmailStrings_MaskViaGeneralRuleWithoutLeakingSecondEmail(string input)
+    {
+        var masked = ValueMasker.MaskString(input);
+        masked.ShouldBe("w***om");
+        masked.ShouldNotContain("personal");
+        masked.ShouldNotContain("gmail.com");
+    }
+
+    [Theory]
+    [InlineData("user@localhost", "u***st")]
+    [InlineData("user@.bad.com", "u***om")]
+    [InlineData("user@bad..com", "u***om")]
+    [InlineData("a@b.1", "a***.1")]
+    [InlineData(".alice@acme.com", ".***om")]
+    [InlineData("alice.@acme.com", "a***om")]
+    [InlineData("alice..bob@acme.com", "a***om")]
+    [InlineData("alice/bob@acme.com", "a***om")]
+    [InlineData("alice'bob@acme.com", "a***om")]
+    public void MaskString_InvalidEmailSyntax_FallsBackToGeneralMasking(string input, string expected)
+    {
+        ValueMasker.MaskString(input).ShouldBe(expected);
     }
 }

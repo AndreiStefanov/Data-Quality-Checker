@@ -57,6 +57,17 @@ public interface ISqlDialect
         string tableName,
         string primaryKeyColumn);
 
+    Task<(string Sql, object Parameters)> PreparePreviewByPrimaryKeysAsync(
+        DbConnection connection,
+        DbTransaction? transaction,
+        string? schemaName,
+        string tableName,
+        string primaryKeyColumn,
+        IReadOnlyList<string> samplePks,
+        int limit,
+        int commandTimeoutSeconds,
+        CancellationToken cancellationToken = default);
+
     string BuildPreviewByScalarPredicateSql(
         string? schemaName,
         string tableName,

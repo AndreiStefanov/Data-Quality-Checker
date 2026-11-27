@@ -20,8 +20,25 @@ Log.Logger = new LoggerConfiguration()
 
 try
 {
+    string? cliStateDbOverride = null;
+    if (isCliScan && !CliScanCommand.TryValidateArgs(args[1..], out cliStateDbOverride, out var cliValidationError))
+    {
+        await Console.Error.WriteLineAsync($"Error: {cliValidationError}");
+        await Console.Error.WriteLineAsync(CliScanCommand.UsageText);
+        return 2;
+    }
+
     // Prevent CLI scan flags (like boolean --pii-pk) from colliding with ASP.NET Core CommandLineConfigurationProvider.
     var builder = WebApplication.CreateBuilder(isCliScan ? [] : args);
+
+    if (isCliScan && !string.IsNullOrWhiteSpace(cliStateDbOverride))
+    {
+        builder.Configuration.AddInMemoryCollection(new Dictionary<string, string?>
+        {
+            ["ConnectionStrings:DefaultConnection"] = cliStateDbOverride,
+            ["Dqc:InternalStateConnectionString"] = cliStateDbOverride
+        });
+    }
 
     builder.Host.UseSerilog((context, services, config) =>
     {
@@ -38,8 +55,6 @@ try
             config.MinimumLevel.Warning();
         }
     });
-
-    var cliStateDbOverride = isCliScan ? CliScanCommand.ExtractStateDbOverride(args[1..]) : null;
 
     // Embedded SQLite (WAL) internal state store (resolve connection string lazily so test host overrides apply)
     builder.Services.AddSingleton<SqlitePragmaConnectionInterceptor>();
@@ -60,6 +75,12 @@ try
     builder.Services.AddOpenApi();
 
     var app = builder.Build();
+
+    if (isCliScan)
+    {
+        // Fail fast on missing/invalid DQC_HMAC_SECRET before creating App_Data/dqc.db or running migrations
+        _ = app.Services.GetRequiredService<DataQualityChecker.Domain.Security.HmacFingerprinter>();
+    }
 
     // Ensure SQLite folder exists and apply migrations on startup
     var runtimeConnectionString = cliStateDbOverride
@@ -103,6 +124,12 @@ try
 catch (Exception ex) when (ex is not HostAbortedException)
 {
     Log.Fatal(ex, "Application terminated unexpectedly");
+    if (isCliScan)
+    {
+        await Console.Error.WriteLineAsync($"Error: {CliScanCommand.BuildSafeErrorMessage(ex)}");
+        return 2;
+    }
+
     return 1;
 }
 finally

@@ -43,7 +43,8 @@ public static partial class SensitiveValueScrubber
         }
 
         var normalized = propertyName.Replace("-", string.Empty, StringComparison.Ordinal)
-                                     .Replace(".", string.Empty, StringComparison.Ordinal);
+                                     .Replace(".", string.Empty, StringComparison.Ordinal)
+                                     .Replace("_", string.Empty, StringComparison.Ordinal);
 
         foreach (var fragment in SensitiveKeyFragments)
         {
@@ -63,6 +64,30 @@ public static partial class SensitiveValueScrubber
             return string.Empty;
         }
 
+        return ScrubCore(input, ApplyScrubRegexes);
+    }
+
+    internal static string ScrubCore(string input, Func<string, string> transform)
+    {
+        ArgumentNullException.ThrowIfNull(transform);
+
+        if (string.IsNullOrEmpty(input))
+        {
+            return string.Empty;
+        }
+
+        try
+        {
+            return transform(input);
+        }
+        catch (RegexMatchTimeoutException)
+        {
+            return RedactedPlaceholder;
+        }
+    }
+
+    private static string ApplyScrubRegexes(string input)
+    {
         var scrubbed = ConnectionStringSecretRegex().Replace(input, $"$1={RedactedPlaceholder}");
         scrubbed = AuthHeaderRegex().Replace(scrubbed, $"$1 {RedactedPlaceholder}");
         scrubbed = UriUserInfoRegex().Replace(scrubbed, $"$1{RedactedPlaceholder}@");
@@ -73,7 +98,7 @@ public static partial class SensitiveValueScrubber
     }
 
     [GeneratedRegex(
-        @"(?i)\b(Password|Pwd|Secret|Token|Api[_-]?Key|Access[_-]?Key|AccountKey|SharedAccessSignature|Private[_-]?Key|Passphrase|Client[_-]?Secret)\s*=\s*(""[^""]*""|'[^']*'|[^;\s\r\n]+)",
+        @"(?i)([A-Za-z0-9_.-]*(?:Password|Pwd|Secret|Token|Api[_-]?Key|Access[_-]?Key|Account[_-]?Key|SharedAccessSignature|Private[_-]?Key|Passphrase|Credential|Client[_-]?Secret))\b\s*=\s*(?:""[^""]*""|'[^']*'|[^;\r\n]+?(?=\s*(?:;|$|\r|\n)))",
         RegexOptions.Compiled,
         matchTimeoutMilliseconds: 100)]
     private static partial Regex ConnectionStringSecretRegex();
@@ -85,7 +110,7 @@ public static partial class SensitiveValueScrubber
     private static partial Regex AuthHeaderRegex();
 
     [GeneratedRegex(
-        @"([a-zA-Z][a-zA-Z0-9+.-]*://)[^/\s:@]+:[^/\s@]+@",
+        @"([a-zA-Z][a-zA-Z0-9+.-]*://)[^/\s:@]*:[^/\s@]+@",
         RegexOptions.Compiled,
         matchTimeoutMilliseconds: 100)]
     private static partial Regex UriUserInfoRegex();

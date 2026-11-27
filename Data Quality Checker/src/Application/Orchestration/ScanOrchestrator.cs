@@ -4,6 +4,7 @@ using DataQualityChecker.Domain.Enums;
 using DataQualityChecker.Domain.Security;
 using DataQualityChecker.Domain.SystemEntities;
 using DataQualityChecker.Infrastructure.Persistence;
+using Microsoft.EntityFrameworkCore;
 
 namespace DataQualityChecker.Application.Orchestration;
 
@@ -147,9 +148,28 @@ public sealed class ScanOrchestrator(
         }
         catch
         {
+            dbContext.ChangeTracker.Clear();
+
+            await dbContext.FoundIssues
+                .Where(f => f.ValidationRunId == run.Id)
+                .ExecuteDeleteAsync(CancellationToken.None);
+            await dbContext.Reports
+                .Where(r => r.ValidationRunId == run.Id)
+                .ExecuteDeleteAsync(CancellationToken.None);
+
+            var completedAt = DateTime.UtcNow;
             run.Status = ValidationRunStatus.Failed;
-            run.CompletedAt = DateTime.UtcNow;
-            await dbContext.SaveChangesAsync(CancellationToken.None);
+            run.CompletedAt = completedAt;
+            run.TotalRecords = 0;
+            await dbContext.ValidationRuns
+                .Where(r => r.Id == run.Id)
+                .ExecuteUpdateAsync(
+                    setters => setters
+                        .SetProperty(r => r.Status, ValidationRunStatus.Failed)
+                        .SetProperty(r => r.CompletedAt, completedAt)
+                        .SetProperty(r => r.TotalRecords, 0L),
+                    CancellationToken.None);
+
             throw;
         }
     }

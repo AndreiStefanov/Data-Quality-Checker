@@ -1,4 +1,3 @@
-using System.Globalization;
 using System.Text.Json;
 using Dapper;
 using DataQualityChecker.Application.Security;
@@ -81,12 +80,17 @@ public sealed class EphemeralReadThroughService(
                     []);
             }
 
-            var sql = dialect.BuildPreviewByPrimaryKeysSql(
+            var (sql, parameters) = await dialect.PreparePreviewByPrimaryKeysAsync(
+                connection,
+                transaction,
                 run.SchemaName,
                 issue.TableName,
-                config.PrimaryKeyColumn);
+                config.PrimaryKeyColumn,
+                samplePks,
+                MaxPreviewRows,
+                PreviewTimeoutSeconds,
+                cancellationToken);
 
-            var parameters = BuildPrimaryKeyParameters(samplePks, MaxPreviewRows);
             rawRows = await connection.QueryAsync(
                 new CommandDefinition(
                     sql,
@@ -107,12 +111,15 @@ public sealed class EphemeralReadThroughService(
                     cancellationToken: cancellationToken));
         }
 
+        var effectiveIsPrimaryKeyPii = config.IsPrimaryKeyPii
+            || issue.LocatorStrategy == LocatorStrategy.EphemeralPredicateOnly;
+
         var maskedRows = rawRows
             .Cast<IDictionary<string, object>>()
             .Select(row => ValueMasker.MaskRow(
                 row,
                 config.PrimaryKeyColumn,
-                config.IsPrimaryKeyPii,
+                effectiveIsPrimaryKeyPii,
                 request.Unmask))
             .ToArray();
 
@@ -153,40 +160,6 @@ public sealed class EphemeralReadThroughService(
             _ => throw new NotSupportedException(
                 $"Ephemeral live preview is not implemented for rule type '{ruleType ?? "unknown"}'.")
         };
-    }
-
-    private static object BuildPrimaryKeyParameters(string[] samplePks, int limit)
-    {
-        var int64Values = new long[samplePks.Length];
-        var allInt64 = true;
-        for (var i = 0; i < samplePks.Length; i++)
-        {
-            if (!long.TryParse(samplePks[i], NumberStyles.AllowLeadingSign, CultureInfo.InvariantCulture, out int64Values[i]))
-            {
-                allInt64 = false;
-                break;
-            }
-        }
-
-        if (allInt64)
-        {
-            return new { PrimaryKeys = int64Values, Limit = limit };
-        }
-
-        var guidValues = new Guid[samplePks.Length];
-        var allGuid = true;
-        for (var i = 0; i < samplePks.Length; i++)
-        {
-            if (!Guid.TryParse(samplePks[i], out guidValues[i]))
-            {
-                allGuid = false;
-                break;
-            }
-        }
-
-        return allGuid
-            ? new { PrimaryKeys = guidValues, Limit = limit }
-            : new { PrimaryKeys = samplePks, Limit = limit };
     }
 }
 
