@@ -186,7 +186,7 @@ public sealed class PostgresDialectAndCompilerTests
             "varchar",
             ["1001", "1002"],
             50);
-        numericStringResult.Sql.ShouldContain("WHERE \"id\" IN @PrimaryKeys");
+        numericStringResult.Sql.ShouldContain("WHERE \"id\" = ANY(@PrimaryKeys)");
         numericStringResult.Sql.ShouldNotContain("CAST(");
         GetPrimaryKeysParameter(numericStringResult.Parameters).ShouldBeOfType<string[]>().ShouldBe(["1001", "1002"]);
 
@@ -196,7 +196,7 @@ public sealed class PostgresDialectAndCompilerTests
             "text",
             ["550e8400-e29b-41d4-a716-446655440000"],
             50);
-        uuidStringResult.Sql.ShouldContain("WHERE \"id\" IN @PrimaryKeys");
+        uuidStringResult.Sql.ShouldContain("WHERE \"id\" = ANY(@PrimaryKeys)");
         uuidStringResult.Sql.ShouldNotContain("CAST(");
         GetPrimaryKeysParameter(uuidStringResult.Parameters).ShouldBeOfType<string[]>();
 
@@ -206,7 +206,7 @@ public sealed class PostgresDialectAndCompilerTests
             "int8",
             ["10", "20"],
             50);
-        int8Result.Sql.ShouldContain("WHERE \"id\" IN @PrimaryKeys");
+        int8Result.Sql.ShouldContain("WHERE \"id\" = ANY(@PrimaryKeys)");
         GetPrimaryKeysParameter(int8Result.Parameters).ShouldBeOfType<long[]>().ShouldBe([10L, 20L]);
 
         var int4Result = PostgresDialect.BuildTypedPostgresPreviewByPrimaryKeys(
@@ -223,7 +223,7 @@ public sealed class PostgresDialectAndCompilerTests
             "uuid",
             ["550e8400-e29b-41d4-a716-446655440000"],
             50);
-        uuidResult.Sql.ShouldContain("WHERE \"id\" IN @PrimaryKeys");
+        uuidResult.Sql.ShouldContain("WHERE \"id\" = ANY(@PrimaryKeys)");
         GetPrimaryKeysParameter(uuidResult.Parameters)
             .ShouldBeOfType<Guid[]>()
             .ShouldBe([Guid.Parse("550e8400-e29b-41d4-a716-446655440000")]);
@@ -234,7 +234,7 @@ public sealed class PostgresDialectAndCompilerTests
             "numeric",
             ["12345678901234567890.5"],
             50);
-        numericResult.Sql.ShouldContain("WHERE \"id\" IN @PrimaryKeys");
+        numericResult.Sql.ShouldContain("WHERE \"id\" = ANY(@PrimaryKeys)");
         GetPrimaryKeysParameter(numericResult.Parameters)
             .ShouldBeOfType<decimal[]>()
             .ShouldBe([12345678901234567890.5m]);
@@ -245,7 +245,7 @@ public sealed class PostgresDialectAndCompilerTests
             pgTypeName: null,
             ["42"],
             50);
-        unknownResult.Sql.ShouldContain("WHERE CAST(\"id\" AS TEXT) IN @PrimaryKeys");
+        unknownResult.Sql.ShouldContain("WHERE CAST(\"id\" AS TEXT) = ANY(@PrimaryKeys)");
         GetPrimaryKeysParameter(unknownResult.Parameters).ShouldBeOfType<string[]>().ShouldBe(["42"]);
     }
 

@@ -141,14 +141,14 @@ public sealed class PostgresDialect : AnsiSqlDialectBase
         var directSql = BuildFilteredPreviewByPrimaryKeysSql(
             formattedTable,
             quotedPk,
-            $"{quotedPk} IN @PrimaryKeys",
+            $"{quotedPk} = ANY(@PrimaryKeys)",
             additionalFailurePredicateSql,
             quotedUniqueColumn);
 
         var textFallbackSql = BuildFilteredPreviewByPrimaryKeysSql(
             formattedTable,
             quotedPk,
-            $"CAST({quotedPk} AS TEXT) IN @PrimaryKeys",
+            $"CAST({quotedPk} AS TEXT) = ANY(@PrimaryKeys)",
             additionalFailurePredicateSql,
             quotedUniqueColumn);
 
