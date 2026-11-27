@@ -10,3 +10,9 @@ project.assets.json
 *.csproj.nuget.*
 
 *.env
+
+# Local SQLite database state
+App_Data/
+*.db
+*.db-wal
+*.db-shm

@@ -1,10 +1,12 @@
+using DataQualityChecker.Infrastructure.Logging;
 using DataQualityChecker.Infrastructure.Persistence;
 using Microsoft.EntityFrameworkCore;
+using Scalar.AspNetCore;
 using Serilog;
 
-// Bootstrap logger captures startup errors before Serilog is fully configured
+// Bootstrap logger captures startup errors with PII/secret scrubbing active
 Log.Logger = new LoggerConfiguration()
-    .WriteTo.Console()
+    .WriteTo.Console(new SanitizingTextFormatter())
     .CreateBootstrapLogger();
 
 try
@@ -14,39 +16,54 @@ try
     builder.Host.UseSerilog((context, services, config) => config
         .ReadFrom.Configuration(context.Configuration)
         .ReadFrom.Services(services)
-        .Enrich.FromLogContext());
+        .Destructure.With<PiiRedactingDestructuringPolicy>()
+        .Enrich.FromLogContext()
+        .Enrich.With<PiiRedactingLogEventEnricher>()
+        .WriteTo.Console(new SanitizingTextFormatter()));
 
-    // EF Core + SQL Server (replaced with Embedded SQLite in Task 3)
-    builder.Services.AddDbContext<DqcDbContext>(options =>
-        options.UseSqlServer(
-            builder.Configuration.GetConnectionString("DefaultConnection")));
+    var defaultConnectionString = builder.Configuration.GetConnectionString("DefaultConnection")
+        ?? "Data Source=App_Data/dqc.db";
 
-    // Swagger + Controllers
+    // Embedded SQLite (WAL) internal state store
+    builder.Services.AddSingleton<SqlitePragmaConnectionInterceptor>();
+    builder.Services.AddDbContext<DqcDbContext>((serviceProvider, options) =>
+        options.UseSqlite(defaultConnectionString)
+            .AddInterceptors(serviceProvider.GetRequiredService<SqlitePragmaConnectionInterceptor>()));
+
+    // Native .NET 10 OpenAPI + Scalar + Controllers
     builder.Services.AddControllers();
-    builder.Services.AddEndpointsApiExplorer();
-    builder.Services.AddSwaggerGen(c =>
-    {
-        c.SwaggerDoc("v1", new() { Title = "Data Quality Checker API", Version = "v1" });
-    });
+    builder.Services.AddOpenApi();
 
     var app = builder.Build();
 
-    // Auto-apply migrations at startup for Docker deployments
+    // Ensure SQLite folder exists and apply migrations on startup
+    SqliteDatabaseSetup.EnsureDirectoryExists(defaultConnectionString);
     using (var scope = app.Services.CreateScope())
     {
         var db = scope.ServiceProvider.GetRequiredService<DqcDbContext>();
         db.Database.Migrate();
     }
 
-    app.UseSwagger();
-    app.UseSwaggerUI(c => c.SwaggerEndpoint("/swagger/v1/swagger.json", "DQC API v1"));
+    app.MapOpenApi();
+    app.MapScalarApiReference();
+
+    app.MapGet("/healthz", async (DqcDbContext db, CancellationToken ct) =>
+    {
+        var connection = db.Database.GetDbConnection();
+        await connection.OpenAsync(ct);
+        await using var cmd = connection.CreateCommand();
+        cmd.CommandText = "PRAGMA journal_mode;";
+        var journalMode = (await cmd.ExecuteScalarAsync(ct))?.ToString() ?? "unknown";
+        return Results.Ok(new { status = "healthy", storage = "sqlite", journalMode });
+    })
+    .WithName("HealthCheck");
 
     app.UseAuthorization();
     app.MapControllers();
 
     app.Run();
 }
-catch (Exception ex)
+catch (Exception ex) when (ex is not HostAbortedException)
 {
     Log.Fatal(ex, "Application terminated unexpectedly");
 }
@@ -54,3 +71,5 @@ finally
 {
     Log.CloseAndFlush();
 }
+
+public partial class Program;

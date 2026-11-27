@@ -3,12 +3,11 @@ using System;
 using DataQualityChecker.Infrastructure.Persistence;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.EntityFrameworkCore.Infrastructure;
-using Microsoft.EntityFrameworkCore.Metadata;
 using Microsoft.EntityFrameworkCore.Storage.ValueConversion;
 
 #nullable disable
 
-namespace Data_Quality_Checker.Migrations
+namespace DataQualityChecker.Migrations
 {
     [DbContext(typeof(DqcDbContext))]
     partial class DqcDbContextModelSnapshot : ModelSnapshot
@@ -16,129 +15,265 @@ namespace Data_Quality_Checker.Migrations
         protected override void BuildModel(ModelBuilder modelBuilder)
         {
 #pragma warning disable 612, 618
-            modelBuilder
-                .HasAnnotation("ProductVersion", "8.0.28")
-                .HasAnnotation("Relational:MaxIdentifierLength", 128);
+            modelBuilder.HasAnnotation("ProductVersion", "10.0.15");
 
-            SqlServerModelBuilderExtensions.UseIdentityColumns(modelBuilder);
-
-            modelBuilder.Entity("Data_Quality_Checker.Domain.SystemEntities.Issue", b =>
+            modelBuilder.Entity("DataQualityChecker.Domain.SystemEntities.FoundIssue", b =>
                 {
                     b.Property<Guid>("Id")
                         .ValueGeneratedOnAdd()
-                        .HasColumnType("uniqueidentifier");
+                        .HasColumnType("TEXT");
 
-                    b.Property<string>("ActualValue")
-                        .HasColumnType("nvarchar(max)");
+                    b.Property<string>("ColumnName")
+                        .IsRequired()
+                        .HasMaxLength(256)
+                        .HasColumnType("TEXT");
 
                     b.Property<string>("Description")
                         .IsRequired()
-                        .HasColumnType("nvarchar(max)");
+                        .HasMaxLength(1000)
+                        .HasColumnType("TEXT");
 
-                    b.Property<string>("FieldName")
+                    b.Property<string>("DiagnosticCode")
                         .IsRequired()
-                        .HasColumnType("nvarchar(max)");
+                        .HasMaxLength(64)
+                        .HasColumnType("TEXT");
 
-                    b.Property<int>("IssueType")
-                        .HasColumnType("int");
-
-                    b.Property<string>("RecordId")
+                    b.Property<string>("ExecutionMode")
                         .IsRequired()
-                        .HasColumnType("nvarchar(max)");
+                        .HasMaxLength(64)
+                        .HasColumnType("TEXT");
 
-                    b.Property<int>("Severity")
-                        .HasColumnType("int");
+                    b.Property<long>("FailedCount")
+                        .HasColumnType("INTEGER");
 
-                    b.Property<string>("SourceId")
+                    b.Property<string>("IssueType")
                         .IsRequired()
-                        .HasColumnType("nvarchar(max)");
+                        .HasMaxLength(64)
+                        .HasColumnType("TEXT");
+
+                    b.Property<string>("LocatorStrategy")
+                        .IsRequired()
+                        .HasMaxLength(64)
+                        .HasColumnType("TEXT");
+
+                    b.Property<string>("RuleDefinitionJson")
+                        .IsRequired()
+                        .HasColumnType("TEXT");
+
+                    b.Property<string>("RuleId")
+                        .IsRequired()
+                        .HasMaxLength(128)
+                        .HasColumnType("TEXT");
+
+                    b.Property<string>("Severity")
+                        .IsRequired()
+                        .HasMaxLength(32)
+                        .HasColumnType("TEXT");
+
+                    b.Property<string>("TableName")
+                        .IsRequired()
+                        .HasMaxLength(256)
+                        .HasColumnType("TEXT");
+
+                    b.Property<long>("TotalRows")
+                        .HasColumnType("INTEGER");
 
                     b.Property<Guid>("ValidationRunId")
-                        .HasColumnType("uniqueidentifier");
+                        .HasColumnType("TEXT");
 
                     b.HasKey("Id");
 
                     b.HasIndex("ValidationRunId");
 
-                    b.ToTable("Issue");
+                    b.ToTable("FoundIssues");
                 });
 
-            modelBuilder.Entity("Data_Quality_Checker.Domain.SystemEntities.ValidationConfiguration", b =>
+            modelBuilder.Entity("DataQualityChecker.Domain.SystemEntities.IssueLocator", b =>
                 {
                     b.Property<Guid>("Id")
                         .ValueGeneratedOnAdd()
-                        .HasColumnType("uniqueidentifier");
+                        .HasColumnType("TEXT");
 
-                    b.Property<DateTime>("CreatedAt")
-                        .HasColumnType("datetime2");
+                    b.Property<Guid>("FoundIssueId")
+                        .HasColumnType("TEXT");
 
-                    b.Property<string>("EnabledRules")
+                    b.Property<string>("RowFingerprintHmac")
                         .IsRequired()
-                        .HasColumnType("nvarchar(max)");
+                        .HasMaxLength(64)
+                        .HasColumnType("TEXT");
 
-                    b.Property<int>("EntityType")
-                        .HasColumnType("int");
-
-                    b.Property<string>("Name")
-                        .IsRequired()
-                        .HasColumnType("nvarchar(max)");
-
-                    b.Property<string>("Thresholds")
-                        .IsRequired()
-                        .HasColumnType("nvarchar(max)");
+                    b.Property<string>("SurrogatePkValue")
+                        .HasMaxLength(128)
+                        .HasColumnType("TEXT");
 
                     b.HasKey("Id");
 
-                    b.ToTable("ValidationConfiguration");
+                    b.HasIndex("FoundIssueId", "RowFingerprintHmac")
+                        .IsUnique();
+
+                    b.ToTable("IssueLocators");
                 });
 
-            modelBuilder.Entity("Data_Quality_Checker.Domain.SystemEntities.ValidationRunIdentifier", b =>
+            modelBuilder.Entity("DataQualityChecker.Domain.SystemEntities.Report", b =>
                 {
                     b.Property<Guid>("Id")
                         .ValueGeneratedOnAdd()
-                        .HasColumnType("uniqueidentifier");
+                        .HasColumnType("TEXT");
+
+                    b.Property<DateTime>("GeneratedAt")
+                        .HasColumnType("TEXT");
+
+                    b.Property<string>("Summary")
+                        .IsRequired()
+                        .HasColumnType("TEXT");
+
+                    b.Property<Guid>("ValidationRunId")
+                        .HasColumnType("TEXT");
+
+                    b.HasKey("Id");
+
+                    b.HasIndex("ValidationRunId");
+
+                    b.ToTable("Reports");
+                });
+
+            modelBuilder.Entity("DataQualityChecker.Domain.SystemEntities.ValidationConfiguration", b =>
+                {
+                    b.Property<Guid>("Id")
+                        .ValueGeneratedOnAdd()
+                        .HasColumnType("TEXT");
+
+                    b.Property<DateTime>("CreatedAt")
+                        .HasColumnType("TEXT");
+
+                    b.Property<string>("Dialect")
+                        .IsRequired()
+                        .HasMaxLength(32)
+                        .HasColumnType("TEXT");
+
+                    b.Property<bool>("IsPrimaryKeyPii")
+                        .HasColumnType("INTEGER");
+
+                    b.Property<string>("Name")
+                        .IsRequired()
+                        .HasMaxLength(200)
+                        .HasColumnType("TEXT");
+
+                    b.Property<string>("PrimaryKeyColumn")
+                        .IsRequired()
+                        .HasMaxLength(256)
+                        .HasColumnType("TEXT");
+
+                    b.Property<string>("RulesJson")
+                        .IsRequired()
+                        .HasColumnType("TEXT");
+
+                    b.Property<string>("SchemaName")
+                        .IsRequired()
+                        .HasMaxLength(128)
+                        .HasColumnType("TEXT");
+
+                    b.Property<string>("SourceIdentifier")
+                        .IsRequired()
+                        .HasMaxLength(256)
+                        .HasColumnType("TEXT");
+
+                    b.Property<string>("TableName")
+                        .IsRequired()
+                        .HasMaxLength(256)
+                        .HasColumnType("TEXT");
+
+                    b.HasKey("Id");
+
+                    b.ToTable("ValidationConfigurations");
+                });
+
+            modelBuilder.Entity("DataQualityChecker.Domain.SystemEntities.ValidationRunIdentifier", b =>
+                {
+                    b.Property<Guid>("Id")
+                        .ValueGeneratedOnAdd()
+                        .HasColumnType("TEXT");
 
                     b.Property<DateTime?>("CompletedAt")
-                        .HasColumnType("datetime2");
+                        .HasColumnType("TEXT");
 
                     b.Property<Guid>("ConfigurationId")
-                        .HasColumnType("uniqueidentifier");
+                        .HasColumnType("TEXT");
 
-                    b.Property<int>("EntityType")
-                        .HasColumnType("int");
+                    b.Property<string>("Dialect")
+                        .IsRequired()
+                        .HasMaxLength(32)
+                        .HasColumnType("TEXT");
+
+                    b.Property<string>("SchemaName")
+                        .IsRequired()
+                        .HasMaxLength(128)
+                        .HasColumnType("TEXT");
 
                     b.Property<DateTime>("StartedAt")
-                        .HasColumnType("datetime2");
+                        .HasColumnType("TEXT");
 
-                    b.Property<int>("Status")
-                        .HasColumnType("int");
+                    b.Property<string>("Status")
+                        .IsRequired()
+                        .HasMaxLength(32)
+                        .HasColumnType("TEXT");
 
-                    b.Property<int>("TotalRecords")
-                        .HasColumnType("int");
+                    b.Property<string>("TableName")
+                        .IsRequired()
+                        .HasMaxLength(256)
+                        .HasColumnType("TEXT");
+
+                    b.Property<long>("TotalRecords")
+                        .HasColumnType("INTEGER");
 
                     b.HasKey("Id");
 
                     b.HasIndex("ConfigurationId");
 
+                    b.HasIndex("StartedAt");
+
                     b.ToTable("ValidationRuns");
                 });
 
-            modelBuilder.Entity("Data_Quality_Checker.Domain.SystemEntities.Issue", b =>
+            modelBuilder.Entity("DataQualityChecker.Domain.SystemEntities.FoundIssue", b =>
                 {
-                    b.HasOne("Data_Quality_Checker.Domain.SystemEntities.ValidationRunIdentifier", null)
+                    b.HasOne("DataQualityChecker.Domain.SystemEntities.ValidationRunIdentifier", null)
                         .WithMany()
                         .HasForeignKey("ValidationRunId")
                         .OnDelete(DeleteBehavior.Cascade)
                         .IsRequired();
                 });
 
-            modelBuilder.Entity("Data_Quality_Checker.Domain.SystemEntities.ValidationRunIdentifier", b =>
+            modelBuilder.Entity("DataQualityChecker.Domain.SystemEntities.IssueLocator", b =>
                 {
-                    b.HasOne("Data_Quality_Checker.Domain.SystemEntities.ValidationConfiguration", null)
+                    b.HasOne("DataQualityChecker.Domain.SystemEntities.FoundIssue", null)
+                        .WithMany("Locators")
+                        .HasForeignKey("FoundIssueId")
+                        .OnDelete(DeleteBehavior.Cascade)
+                        .IsRequired();
+                });
+
+            modelBuilder.Entity("DataQualityChecker.Domain.SystemEntities.Report", b =>
+                {
+                    b.HasOne("DataQualityChecker.Domain.SystemEntities.ValidationRunIdentifier", null)
+                        .WithMany()
+                        .HasForeignKey("ValidationRunId")
+                        .OnDelete(DeleteBehavior.Cascade)
+                        .IsRequired();
+                });
+
+            modelBuilder.Entity("DataQualityChecker.Domain.SystemEntities.ValidationRunIdentifier", b =>
+                {
+                    b.HasOne("DataQualityChecker.Domain.SystemEntities.ValidationConfiguration", null)
                         .WithMany()
                         .HasForeignKey("ConfigurationId")
                         .OnDelete(DeleteBehavior.Cascade)
                         .IsRequired();
+                });
+
+            modelBuilder.Entity("DataQualityChecker.Domain.SystemEntities.FoundIssue", b =>
+                {
+                    b.Navigation("Locators");
                 });
 #pragma warning restore 612, 618
         }
